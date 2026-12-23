@@ -1,0 +1,52 @@
+-- Lemmas about the prelude's lists, proved by induction.
+--
+-- Each lemma is a total function. Its recursion is the induction and its
+-- contract is the statement. A call to a lemma, even one whose result is
+-- never used, gives the caller the lemma's contract as a fact.
+--
+-- Pending: this module is kept out of examples/surface because the
+-- self-hosted compiler does not accept all of it yet. On 7b6c7fe3:
+--
+--   lemma                      reference checker   telomare check
+--   mapLength                  accepted            accepted
+--   sumShift                   accepted            refused (98)
+--   sumAppend                  accepted            refused (98)
+--   sameRefl, appendAssoc      accepted            refused (98)
+--
+-- The reference checker is Surface.Compile.checkFile in the private
+-- `reference` library. It refuses the wrong variants of these lemmas
+-- (a contract off by one, sumShift without its second call), so its
+-- acceptance is not vacuous. The bare law
+-- `law mapLen f xs = length (map f xs) == length xs` no longer needs
+-- mapLength: both checkers prove it directly since d7f66225.
+export (mapLength, sumShift, sumAppend, sameNats, sameRefl, appendAssoc)
+
+mapLength f xs ensures \_ -> length (map f xs) == length xs
+mapLength _ [] = True
+mapLength f (_:xs) = mapLength f xs
+
+-- The accumulator comes out of a left sum. Unfolding the fold from 0
+-- gives 0 + x, which is x only when x is a numeral; the elements of an
+-- arbitrary list need not be, so the second call says 0 + x.
+sumShift a xs ensures \_ -> foldl (+) a xs == a + foldl (+) 0 xs
+sumShift _ [] = True
+sumShift a (x:xs) = let p = sumShift (a + x) xs in let q = sumShift (0 + x) xs in p && q
+
+sumAppend a xs ys ensures \_ -> foldl (+) a (append xs ys) == foldl (+) (foldl (+) a xs) ys
+sumAppend _ [] _ = True
+sumAppend a (x:xs) ys = sumAppend (a + x) xs ys
+
+-- Equality of two lists of numerals, element by element. The language's
+-- === compares through an interface only, so list laws state equality
+-- with this instead.
+sameNats [] [] = True
+sameNats (x:xs) (y:ys) = x == y && sameNats xs ys
+sameNats _ _ = False
+
+sameRefl xs ensures \_ -> sameNats xs xs
+sameRefl [] = True
+sameRefl (_:xs) = sameRefl xs
+
+appendAssoc xs ys zs ensures \_ -> sameNats (append (append xs ys) zs) (append xs (append ys zs))
+appendAssoc [] ys zs = sameRefl (append ys zs)
+appendAssoc (_:xs) ys zs = appendAssoc xs ys zs
