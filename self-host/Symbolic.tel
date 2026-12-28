@@ -363,3 +363,41 @@ assign facts i op = case op of
 structurallySmaller facts parent x = case origin (value facts x) of
   Child i n -> parent == i && isPositive facts n
   _ -> False
+
+-- A sum that is no numeral is its subject under zero heads. The subject
+-- and the length determine the tree.
+alike facts (x,y) = identical 128 facts [(x,y)] || case (value facts x,value facts y) of
+  (Value m _ (Padded a),Value n _ (Padded b)) -> sameAtom a b && equivalent (constraints facts) m n
+  _ -> False
+
+-- A total function returns the same tree on the same arguments. Mark
+-- a call's unknown result with the instance and its arguments, and
+-- share that result with every later call that repeats them. No
+-- primitive or universal operation uses this key.
+callKey j = [0,6,j]
+recall facts j args = case facts of
+  Facts values _ _ ->
+    let repeats (_,Value _ _ (App key xs)) =
+          sameText key (callKey j) && length xs == length args && all (alike facts) (zip xs args)
+        repeats _ = False
+    in find repeats (mapValues values)
+tagCall facts i j args = case definition facts (Register i) of
+  (Register k,Value n o Plain) -> if k == i then bind facts i (Value n o (App (callKey j) args)) else facts
+  _ -> facts
+
+-- The constructor of a tree is known once its length is zero or positive.
+decided facts x = case meaning (value facts x) of
+  Pair _ _ -> True
+  _ -> let n = measure facts x in isJust (valueOf n) || isPositive facts n || isZero facts n
+
+-- Read a field through the register that defines the tree, so that
+-- every alias of the tree shares it.
+rooted facts (Project side x) = case root facts x of
+  Register k -> Project side (Register k)
+  _ -> Project side x
+rooted _ op = op
+
+-- The first register above every one bound so far. Claiming a register
+-- keeps a range below it away from later unfoldings.
+frontier (Facts values _ _) = foldl (\top k -> max top (k + 1)) 0 (mapKeys values)
+claimRegister facts i = bind facts i (Value zeroSize Unknown Numeric)

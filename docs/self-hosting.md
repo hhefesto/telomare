@@ -393,6 +393,48 @@ original diagnostic. This works for a divisor of any size. Enumerating
 small spine lengths instead ran out of the 24,000-step budget on
 `tighten` and could not distinguish two divisors above the cutoff.
 
+### Lemmas by induction
+
+A lemma is a total function whose postcondition states a property.
+Its recursive calls supply the induction hypotheses.
+
+```haskell
+shift a xs ensures \_ -> foldl (+) a xs == a + foldl (+) 0 xs
+shift _ [] = True
+shift a (x:xs) = let p = shift (a + x) xs in let q = shift (0 + x) xs in p && q
+```
+
+The ordinary walk gives every call a fresh result. The statement at
+the end of an arm then never meets the facts assumed after the
+recursive calls. After a failed assertion, postcondition or law,
+[Verify](../self-host/Verify.tel) walks the same block once more with
+two rules of the reference prover.
+
+A call to an already verified instance unfolds in place when the caller
+knows the constructor of every argument that the callee projects or
+compares with zero. The callee's registers move above the caller's.
+Its own obligations become facts, because it was verified on its own,
+and a branch it proved unreachable ends the path. Unfoldings nest at
+most eight deep. A member of the current recursive group stays folded.
+
+Every other call keeps a folded result marked with its instance and
+arguments in [Symbolic](../self-host/Symbolic.tel). A later call of the
+same instance on identical arguments shares that result. Two sums that
+are not numerals are identical when they pad the same subject to the
+same length. If a call was left folded before the constructor of its
+argument was known, the later unfolding has the same length.
+
+In the example, the second arm unfolds both folds of the statement on
+`x:xs`. The residual calls on `xs` are the ones the two recursive calls
+already related, and linear arithmetic finishes the proof. With one
+recursive call the proof fails.
+
+Only the failed block is walked again, and a failed deep walk reports
+the diagnostic reached without it. A program accepted before keeps its
+ranks and its code. The typed cases after `MapRestricted` in
+[Typed](../test/cli/Typed.hs) hold four such lemmas with false
+statements and missing steps beside them.
+
 ## Native loop sharing
 
 [Machine](../self-host/Machine.tel) lowers a verified program to a

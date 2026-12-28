@@ -16,7 +16,7 @@ import Tokens
 import Work
 
 data Task = Size Linear Atom | Bound Nat Nat Atom | Run (Fix Statement) | Check Pos Claim Atom | Refine Atom
-          | Save Bool Atom | Alias Nat Atom
+          | Save Bool Atom | Alias Nat Atom | Inline Nat Nat (Fix Statement) | Agree Nat Atom
 data Path = Path Facts (Maybe Atom) (Maybe Atom) (List Task)
 
 -- Only a call within the group needs to distinguish the two proofs.
@@ -96,11 +96,89 @@ free (_:fuel) group (PackFix stmt:rest) = case stmt of
   Choose _ _ a _ b _ -> free fuel group (append a (append b rest))
   _ -> False
 
-advance ((trial,(listsChecked,guards)),group,summary) source facts own incoming task rest paths evidence =
+-- An unfolded callee keeps its own code. Its registers move above every
+-- register of the caller and of earlier unfoldings on the same path.
+lift base (Register i) = Register (base + i)
+lift _ x = x
+liftOp base op = case op of
+  Copy x -> Copy (lift base x)
+  PairOf x y -> PairOf (lift base x) (lift base y)
+  Project side x -> Project side (lift base x)
+  Primitive f x y -> Primitive f (lift base x) (lift base y)
+  Abstract key xs -> Abstract key (map (lift base) xs)
+  Invoke p j xs -> Invoke p j (map (lift base) xs)
+
+-- The highest register of a block and the formals whose constructor it
+-- inspects: a projection or a comparison with zero.
+survey _ _ [] found = Just found
+survey [] _ _ _ = Nothing
+survey (_:fuel) params (PackFix stmt:rest) (top,opened) =
+  let formal (Register i) = if elem i params then [i] else []
+      formal _ = []
+      against (Constant n) x = if n == 0 then formal x else []
+      against _ _ = []
+      opens op = case op of
+        Project _ x -> formal x
+        Primitive EqNat x y -> append (against x y) (against y x)
+        Primitive LtNat x y -> against x y
+        _ -> []
+      next = survey fuel params
+  in case stmt of
+    Assign i op -> next rest (max i top,append (opens op) opened)
+    Choose i x yes _ no _ -> next (append yes (append no rest)) (max i top,append (formal x) opened)
+    Require _ _ xs _ -> next (append xs rest) (top,opened)
+    Assume xs _ -> next (append xs rest) (top,opened)
+    SetRank _ xs _ -> next (append xs rest) (top,opened)
+    Impossible _ -> next rest (top,opened)
+
+-- Unfold a verified callee only where the caller already knows the
+-- constructor of every argument the callee inspects. The depth bounds
+-- unfoldings nested through the callee's own calls.
+unfolding fuel facts depth callee args = case callee of
+  Nothing -> Nothing
+  Just (Instance _ _ _ params (Block body result) _) ->
+    if depth == 0 || length params /= length args then Nothing
+    else case survey fuel params body (foldl max 0 params,[]) of
+      Nothing -> Nothing
+      Just (top,opened) ->
+        let known p = maybe False (decided facts) (lookup p (zip params args))
+        in if nonempty opened && all known opened then Just (top,(params,(body,result))) else Nothing
+
+advance (((trial,deep),(listsChecked,guards)),group,summary) source facts own incoming task rest paths evidence =
   let go next todo = Right (Path next own incoming todo:paths,evidence)
       branchOn yes test todo todoPaths =
         foldr (\f ps -> Path f own incoming todo:ps) todoPaths (branch facts yes test)
       assume x = Right (branchOn True x rest paths,evidence)
+      callee j = case summary of
+        (known,_,_) -> find (\inst -> instanceId inst == j) known
+      -- The facts and the remaining work after a call. Outside the deep
+      -- proof this is only the callee's summary. An unfolding comes
+      -- first: a call left folded earlier, before its argument's
+      -- constructor was known, still has the length of the unfolded one.
+      call depth i j args =
+        let earlier = if deep == 0 then Nothing else recall facts j args
+            opened = if deep == 0 then Nothing else unfolding (workList 1024) facts depth (callee j) args
+        in case opened of
+          Just (top,(params,(body,result))) ->
+            let base = max deep (frontier facts)
+                formals = zipWith (\p a -> Alias (base + p) a) params args
+                agreed = case earlier of
+                  Just (old,_) -> Agree i old:rest
+                  Nothing -> rest
+                after = Alias i (lift base result):agreed
+                todo = foldr (\stmt more -> Inline base (depth - 1) stmt:more) after body
+            in (claimRegister facts (base + top + 1),append formals todo)
+          Nothing -> case earlier of
+            Just entry -> (record facts i entry,rest)
+            Nothing ->
+              let folded = summarize facts i summary j args
+              in (if deep == 0 then folded else tagCall folded i j args,rest)
+      -- A statement of the block itself, or one of an unfolded callee
+      -- with the offset of its registers and the depth still allowed.
+      frame = case task of
+        Run stmt -> Just ((False,(0,8)),stmt)
+        Inline base depth stmt -> Just ((True,(base,depth)),stmt)
+        _ -> Nothing
   in case task of
     Bound i n a ->
       let upper = plus (constant n) (measure facts (Register i))
@@ -108,38 +186,52 @@ advance ((trial,(listsChecked,guards)),group,summary) source facts own incoming 
     Size n a -> if equivalent (constraints facts) n (measure facts a)
                 then go facts rest else Left Limit
     Alias i a -> go (assign facts i (Copy a)) rest
+    Agree i a -> go (addRows facts (eq (measure facts (Register i)) (measure facts a))) rest
     Check p claim x ->
       if holds facts x || all (compose refutedByCases constraints) (branch facts False x)
          then assume x else Left (Invalid p (reason claim) [])
     Refine x -> assume x
     Save True x -> Right (Path facts (Just x) incoming rest:paths,evidence)
     Save False x -> Right (Path facts own (Just x) rest:paths,evidence)
-    Run (PackFix stmt) -> case stmt of
-      Require p claim xs x ->
-        let discharged = case claim of
-              Matches -> listsChecked
-              Nonempty -> listsChecked
-              _ -> False
-        in go facts (schedule xs ((if discharged then Refine x else Check p claim x):rest))
-      Assume xs x -> go facts (schedule xs (Refine x:rest))
-      SetRank here xs x -> go facts (schedule xs (Save here x:rest))
-      Impossible p -> if listsChecked then Right (paths,evidence) else Left (Invalid p 92 [])
-      Choose i test yes a no b ->
-        let arm xs x = schedule xs (Alias i x:rest)
-            other = branchOn False test (arm no b) paths
-        in if trial && free (workList 1024) group (append yes no)
-           then go (plain facts i (variable i)) rest
-           else Right (branchOn True test (arm yes a) other,evidence)
-      Assign i (Invoke p j args) ->
-        let next = summarize facts i summary j args
-            resume more = Right (Path next own Nothing rest:paths,more)
-        in if not (all (proven facts) (entryRows guards facts j args)) then Left (Invalid p 97 [])
-           else case find (\inst -> instanceId inst == j) group of
-             Nothing -> resume evidence
-             Just dest -> case evidence of
-               Flows xs -> resume (Flows (flow facts source dest args:xs))
-               Edges xs -> resume (Edges (edge facts source dest args own incoming:xs))
-      Assign i op -> go (assign facts i op) rest
+    _ -> case frame of
+      Nothing -> Left Limit
+      -- An unfolded callee was verified on its own. Its obligations
+      -- are facts here, and a branch it proved unreachable ends the path.
+      Just ((unfolded,(base,depth)),PackFix stmt) ->
+        let up x = if unfolded then lift base x else x
+            inner xs todo =
+              if unfolded then foldr (\s more -> Inline base depth s:more) todo xs else schedule xs todo
+        in case stmt of
+          Require p claim xs x ->
+            let discharged = unfolded || case claim of
+                  Matches -> listsChecked
+                  Nonempty -> listsChecked
+                  _ -> False
+            in go facts (inner xs ((if discharged then Refine (up x) else Check p claim x):rest))
+          Assume xs x -> go facts (inner xs (Refine (up x):rest))
+          SetRank here xs x -> if unfolded then go facts rest else go facts (schedule xs (Save here x:rest))
+          Impossible p ->
+            if unfolded || listsChecked then Right (paths,evidence) else Left (Invalid p 92 [])
+          Choose i test yes a no b ->
+            let arm xs x = inner xs (Alias (base + i) (up x):rest)
+                other = branchOn False (up test) (arm no b) paths
+            in if trial && free (workList 1024) group (append yes no)
+               then go (plain facts i (variable i)) rest
+               else Right (branchOn True (up test) (arm yes a) other,evidence)
+          Assign i (Invoke p j args) ->
+            case call depth (base + i) j (if unfolded then map (lift base) args else args) of
+              (next,todo) ->
+                let resume more = Right (Path next own Nothing todo:paths,more)
+                in if unfolded then go next todo
+                   else if not (all (proven facts) (entryRows guards facts j args)) then Left (Invalid p 97 [])
+                   else case find (\inst -> instanceId inst == j) group of
+                     Nothing -> resume evidence
+                     Just dest -> case evidence of
+                       Flows xs -> resume (Flows (flow facts source dest args:xs))
+                       Edges xs -> resume (Edges (edge facts source dest args own incoming:xs))
+          Assign i op ->
+            let moved = if unfolded then liftOp base op else op
+            in go (assign facts (base + i) (if deep > 0 then rooted facts moved else moved)) rest
 
 walk _ _ _ [] evidence = Right evidence
 walk [] _ _ _ _ = Left Limit
@@ -159,7 +251,7 @@ candidate fuel inst (offset,ps) =
   in case (bodyOf inst,prediction facts (map Register args) offset ps) of
     (Block xs result,Just n) ->
       let path = Path facts Nothing Nothing (schedule xs [Size n result])
-      in case walk fuel ((False,(False,[])),[],([],[guess],[])) inst [path] (Edges []) of
+      in case walk fuel (((False,0),(False,[])),[],([],[guess],[])) inst [path] (Edges []) of
         Right _ -> Just guess
         Left _ -> Nothing
     _ -> Nothing
@@ -194,7 +286,7 @@ boundedOrder fuel guards [inst] (known,sizes) failure = case (parameters inst,bo
         summary = (known,guess:sizes,[])
         todo = schedule xs [Bound param 2 result]
         path = Path (initial [param]) Nothing Nothing todo
-    in case walk fuel ((False,(False,guards)),[inst],summary) inst [path] (Edges []) of
+    in case walk fuel (((False,0),(False,guards)),[inst],summary) inst [path] (Edges []) of
       Right (Edges edges) -> selectRanks fuel [inst] edges
       _ -> Left failure
   _ -> Left failure
@@ -207,25 +299,45 @@ shapeSummary inst = fmapMaybe (\rows -> (instanceId inst,rows)) (transfer inst)
 -- an unproved summary of a member of the current recursive group.
 checkBlock start fuel ((trial,(listsChecked,guards)),group,(known,sizes)) source facts (Block xs result) =
   let path = Path facts Nothing Nothing (schedule xs [])
-      run quick lengths shapes = walk fuel ((quick && independent fuel guards source,(listsChecked,guards)),group,(known,lengths,shapes)) source [path] start
+      attemptWith deep quick lengths shapes = walk fuel (((quick && independent fuel guards source,deep),(listsChecked,guards)),group,(known,lengths,shapes)) source [path] start
+      run = attemptWith 0
       ordinary = run trial sizes []
       -- A return length such as 1 + length xs also proves nonemptiness.
       retry k = k == reason Nonempty || k == reason AssertionHolds || k == reason TheoremHolds
+      -- Last, unfold verified callees on known constructors and identify
+      -- repeated calls. A lemma's recursive calls then meet the unfolded
+      -- statement. The deep proof numbers its registers above the
+      -- block's own. It reports the earlier failure when it finds no
+      -- proof either, so no accepted program takes this path. A shape
+      -- summary would hide the call that a repeated call has to match.
+      deepen lengths failed = case survey fuel [] xs (foldl max 0 (parameters source),[]) of
+        Nothing -> failed
+        Just (top,_) -> case attemptWith (top + 1) False lengths [] of
+          Right evidence -> Right evidence
+          Left _ -> failed
+      again lengths outcome = case outcome of
+        Left _ -> deepen lengths outcome
+        _ -> outcome
   in case ordinary of
-    Left (Invalid _ k _) -> if trial || not (retry k) then ordinary else case calls fuel (Block xs result) of
-      Left _ -> ordinary
-      Right ids ->
-        let used = filter (\inst -> elem (instanceId inst) ids) known
-        in if k == reason TheoremHolds then run False (append (mapMaybe induction used) sizes) []
-           else
-             let lengths = append (mapMaybe (affine fuel) used) sizes
-             in if k == reason Nonempty then
-                  -- Try the length alone, skipping choices with no local
-                  -- obligations. Leave the ordinary list analysis available.
-                  case run True lengths [] of
-                    Right evidence -> Right evidence
-                    Left _ -> ordinary
-                else run False lengths (mapMaybe shapeSummary used)
+    Left (Invalid _ k _) ->
+      if trial || not (retry k || k == reason Postcondition) then ordinary
+      else case calls fuel (Block xs result) of
+        Left _ -> ordinary
+        Right ids ->
+          let used = filter (\inst -> elem (instanceId inst) ids) known
+              inductive = append (mapMaybe induction used) sizes
+          in if k == reason Postcondition then deepen inductive ordinary
+             else if k == reason TheoremHolds then again inductive (run False inductive [])
+             else
+               let lengths = append (mapMaybe (affine fuel) used) sizes
+                   shapes = mapMaybe shapeSummary used
+               in if k == reason Nonempty then
+                    -- Try the length alone, skipping choices with no local
+                    -- obligations. Leave the ordinary list analysis available.
+                    case run True lengths [] of
+                      Right evidence -> Right evidence
+                      Left _ -> ordinary
+                  else again lengths (run False lengths shapes)
     _ -> ordinary
 
 ordersFor nested fuel (listsChecked,guards) group summary =

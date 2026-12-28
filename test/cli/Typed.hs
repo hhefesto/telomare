@@ -249,7 +249,8 @@ typedTestsWith observe dir = do
   -- A lemma is a total function whose postcondition is the statement.
   -- Its recursive calls are the induction hypotheses. The proof unfolds
   -- verified callees on a known constructor and identifies repeated
-  -- calls. Each valid lemma has a wrong statement and a missing step.
+  -- calls. Beside each valid lemma stand false statements and, where
+  -- the recursion carries the proof, the same lemma without that step.
   let shift claim rows = ("shift a xs ensures \\_ -> foldl (+) a xs == " ++ claim) : "shift _ [] = True" : rows
       twoCalls = ["shift a (x:xs) = let p = shift (a + x) xs in let q = shift (0 + x) xs in p && q"]
       shifted = "a + foldl (+) 0 xs"
@@ -258,23 +259,38 @@ typedTestsWith observe dir = do
       joinRows = ["joined _ [] _ = True", "joined a (x:xs) ys = joined (a + x) xs ys"]
       sameNats = ["sameNats [] [] = True", "sameNats (x:xs) (y:ys) = x == y && sameNats xs ys",
                   "sameNats _ _ = False"]
-      reflexive claim rows = sameNats ++ ("sameRefl xs ensures \\_ -> sameNats xs " ++ claim) : rows
-      reflRows = ["sameRefl [] = True", "sameRefl (_:xs) = sameRefl xs"]
-      assoc right base = reflexive "xs" reflRows ++
+      reflexive other = sameNats ++ ["sameRefl xs ensures \\_ -> sameNats xs " ++ other,
+                                     "sameRefl [] = True", "sameRefl (_:xs) = sameRefl xs"]
+      assoc right step = reflexive "xs" ++
         ["assoc xs ys zs ensures \\_ -> sameNats (append (append xs ys) zs) (append xs (" ++ right ++ "))",
-         "assoc [] ys zs = " ++ base, "assoc (_:xs) ys zs = assoc xs ys zs"]
+         "assoc [] ys zs = sameRefl (append ys zs)", "assoc (_:xs) ys zs = " ++ step]
+      total = ["total [] = 0", "total (x:xs) = x + total xs"]
+      early claim = total ++ ["split xs ys ensures \\_ -> total (append xs ys) == " ++ claim,
+                              "split xs ys = let n = total (append xs ys) in case xs of",
+                              "  [] -> n == total ys", "  (_:t) -> split t ys"]
+      annotated claim = total ++ ["nats t = map (readNat 0) (forest t)",
+        "step (_, (s, i)) = let ys = nats i in (s, [natTree (assert (\\r -> r == " ++ claim ++ ") (total (1:ys)))])"]
+      anyStart = ["starts a b xs ensures \\_ -> foldl (+) a xs == foldl (+) b xs",
+                  "starts _ _ [] = True", "starts a b (x:xs) = starts (a + x) (b + x) xs"]
   accept "SumShift" (shift shifted twoCalls)
   reject 98 "SumShiftOnce" (shift shifted ["shift a (x:xs) = shift (a + x) xs"]) "postcondition"
   reject 98 "SumShiftOff" (shift "a + foldl (+) 1 xs" twoCalls) "postcondition"
   accept "SumAppend" (joined folded joinRows)
   reject 98 "SumAppendOff" (joined (folded ++ " + 1") joinRows) "postcondition"
   reject 98 "SumAppendBase" (joined folded ["joined _ _ _ = True"]) "postcondition"
-  accept "SameRefl" (reflexive "xs" reflRows)
-  reject 98 "SameReflOff" (reflexive "(0:xs)" reflRows) "postcondition"
-  reject 98 "SameReflBase" (reflexive "xs" ["sameRefl _ = True"]) "postcondition"
-  accept "AppendAssoc" (assoc "append ys zs" "sameRefl (append ys zs)")
-  reject 98 "AppendAssocSwap" (assoc "append zs ys" "sameRefl (append ys zs)") "postcondition"
-  reject 98 "AppendAssocBase" (assoc "append ys zs" "True") "postcondition"
+  accept "SameRefl" (reflexive "xs")
+  reject 98 "SameReflOff" (reflexive "(0:xs)") "postcondition"
+  reject 98 "SameReflTail" (reflexive "(drop 1 xs)") "postcondition"
+  accept "AppendAssoc" (assoc "append ys zs" "assoc xs ys zs")
+  reject 98 "AppendAssocSwap" (assoc "append zs ys" "assoc xs ys zs") "postcondition"
+  reject 98 "AppendAssocStep" (assoc "append ys zs" "True") "postcondition"
+  -- A call made before its argument's constructor is known still meets
+  -- the unfolded call. Two calls agree only on the same arguments.
+  accept "FoldedEarly" (early "total xs + total ys")
+  reject 98 "FoldedEarlyOff" (early "total xs + total ys + 1") "postcondition"
+  reject 98 "SumAnyStart" anyStart "postcondition"
+  accept "UnfoldedAssert" (annotated "1 + total ys")
+  reject 96 "UnfoldedAssertOff" (annotated "2 + total ys") "annotation"
   reject 99 "InheritedMap" (functional ["import FunctionalInstances",
     "implementation lose :: Traversable List where","  fmap _ _ = []",
     "  foldRight = foldr","  traverse = traverseList"]) "law lose.identity"
