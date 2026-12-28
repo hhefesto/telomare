@@ -246,6 +246,35 @@ typedTestsWith observe dir = do
   accept "MapPost" (mapping "ensures \\ys -> length ys == length xs")
   reject 98 "MapBadPost" (mapping "ensures \\ys -> length ys == length xs + 1") "postcondition"
   reject 97 "MapRestricted" (mapping "requires nonempty xs") "law mapped.identity"
+  -- A lemma is a total function whose postcondition is the statement.
+  -- Its recursive calls are the induction hypotheses. The proof unfolds
+  -- verified callees on a known constructor and identifies repeated
+  -- calls. Each valid lemma has a wrong statement and a missing step.
+  let shift claim rows = ("shift a xs ensures \\_ -> foldl (+) a xs == " ++ claim) : "shift _ [] = True" : rows
+      twoCalls = ["shift a (x:xs) = let p = shift (a + x) xs in let q = shift (0 + x) xs in p && q"]
+      shifted = "a + foldl (+) 0 xs"
+      joined claim rows = ("joined a xs ys ensures \\_ -> foldl (+) a (append xs ys) == " ++ claim) : rows
+      folded = "foldl (+) (foldl (+) a xs) ys"
+      joinRows = ["joined _ [] _ = True", "joined a (x:xs) ys = joined (a + x) xs ys"]
+      sameNats = ["sameNats [] [] = True", "sameNats (x:xs) (y:ys) = x == y && sameNats xs ys",
+                  "sameNats _ _ = False"]
+      reflexive claim rows = sameNats ++ ("sameRefl xs ensures \\_ -> sameNats xs " ++ claim) : rows
+      reflRows = ["sameRefl [] = True", "sameRefl (_:xs) = sameRefl xs"]
+      assoc right base = reflexive "xs" reflRows ++
+        ["assoc xs ys zs ensures \\_ -> sameNats (append (append xs ys) zs) (append xs (" ++ right ++ "))",
+         "assoc [] ys zs = " ++ base, "assoc (_:xs) ys zs = assoc xs ys zs"]
+  accept "SumShift" (shift shifted twoCalls)
+  reject 98 "SumShiftOnce" (shift shifted ["shift a (x:xs) = shift (a + x) xs"]) "postcondition"
+  reject 98 "SumShiftOff" (shift "a + foldl (+) 1 xs" twoCalls) "postcondition"
+  accept "SumAppend" (joined folded joinRows)
+  reject 98 "SumAppendOff" (joined (folded ++ " + 1") joinRows) "postcondition"
+  reject 98 "SumAppendBase" (joined folded ["joined _ _ _ = True"]) "postcondition"
+  accept "SameRefl" (reflexive "xs" reflRows)
+  reject 98 "SameReflOff" (reflexive "(0:xs)" reflRows) "postcondition"
+  reject 98 "SameReflBase" (reflexive "xs" ["sameRefl _ = True"]) "postcondition"
+  accept "AppendAssoc" (assoc "append ys zs" "sameRefl (append ys zs)")
+  reject 98 "AppendAssocSwap" (assoc "append zs ys" "sameRefl (append ys zs)") "postcondition"
+  reject 98 "AppendAssocBase" (assoc "append ys zs" "True") "postcondition"
   reject 99 "InheritedMap" (functional ["import FunctionalInstances",
     "implementation lose :: Traversable List where","  fmap _ _ = []",
     "  foldRight = foldr","  traverse = traverseList"]) "law lose.identity"
