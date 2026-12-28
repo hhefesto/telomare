@@ -11,7 +11,7 @@ import qualified Data.Map.Strict as M
 import GHC.Generics (Generic)
 import Numeric.Natural (Natural)
 
-import Runtime.Primitive (Prim, primVal)
+import Runtime.Primitive (Prim, primOp)
 import Runtime.Value
 import Surface.IR
 
@@ -66,6 +66,23 @@ snapshot = L.toStrict . encode
 runImage :: B.ByteString -> Val -> Val
 runImage = evaluate . decode . L.fromStrict
 
+-- The newest binding is slot 0, and bodies mostly read recent bindings.
+-- Each of the first slots has its own reader, picked when the body is
+-- prepared, instead of a general index into the list on every read.
+slot :: Int -> [Val] -> Val
+slot 0 = \env -> case env of { v:_ -> v; _ -> unbound }
+slot 1 = \env -> case env of { _:v:_ -> v; _ -> unbound }
+slot 2 = \env -> case env of { _:_:v:_ -> v; _ -> unbound }
+slot 3 = \env -> case env of { _:_:_:v:_ -> v; _ -> unbound }
+slot k = go k
+  where
+    go :: Int -> [Val] -> Val
+    go !n (v:vs) = if n == 0 then v else go (n - 1) vs
+    go _ [] = unbound
+
+unbound :: Val
+unbound = error "slot outside the environment"
+
 -- Tie the knot once for calls, including mutually recursive instances.
 -- Evaluate arguments before entering the callee so they cannot retain
 -- their caller's environment through a long sequence of tail calls.
@@ -73,7 +90,7 @@ interpreter :: IM.IntMap Expr -> Expr -> [Val] -> Val
 interpreter bodies =
   let functions = IM.map run bodies
       run :: Expr -> [Val] -> Val
-      run (Slot k) = (!! k)
+      run (Slot k) = slot k
       run (Literal n) = const (N n)
       run (First x) = fstV . run x
       run (Second x) = sndV . run x
@@ -81,7 +98,13 @@ interpreter bodies =
         let a = run x
             b = run y
         in \env -> pairV (a env) (b env)
-      run (Op p x y) = primVal p . run (Pair x y)
+      run (Op p x y) =
+        let a = run x
+            b = run y
+            f = primOp p
+        in \env -> let !u = a env
+                       !v = b env
+                   in f u v
       run (Bind x rest) =
         let value = run x
             next = run rest

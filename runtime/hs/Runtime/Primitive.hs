@@ -1,6 +1,6 @@
 {-# LANGUAGE DeriveAnyClass #-}
 -- | Total meanings of arithmetic on arbitrary boundary trees.
-module Runtime.Primitive (Prim(..), allPrims, primName, primVal) where
+module Runtime.Primitive (Prim(..), allPrims, primName, primVal, primOp) where
 
 import Data.Binary (Binary)
 import GHC.Generics (Generic)
@@ -19,20 +19,22 @@ primName p = case p of
   PLt -> "lt"; PEq -> "eq"; PDivmod -> "divmod"
 
 primVal :: Prim -> Val -> Val
-primVal p x = case p of
-  PAdd    -> consZeros lb a
-  PMonus  -> dropSpine lb a
-  PMul    -> N (la * lb)
-  PLt     -> N (if la < lb then 1 else 0)
-  PEq     -> N (if la == lb then 1 else 0)
-  PDivmod
-    | isZero b  -> pairV zeroV a
-    | otherwise -> let q = la `div` lb in pairV (N q) (dropSpine (q * lb) a)
-  where
-    a = fstV x
-    b = sndV x
-    la = spineLen a
-    lb = spineLen b
+primVal p x = primOp p (fstV x) (sndV x)
+
+-- | The same meanings with the two operands apart, so a caller that
+-- has them need not build the pair.
+primOp :: Prim -> Val -> Val -> Val
+primOp p = case p of
+  PAdd    -> \a b -> consZeros (spineLen b) a
+  PMonus  -> \a b -> dropSpine (spineLen b) a
+  PMul    -> \a b -> N (spineLen a * spineLen b)
+  PLt     -> \a b -> N (if spineLen a < spineLen b then 1 else 0)
+  PEq     -> \a b -> N (if spineLen a == spineLen b then 1 else 0)
+  PDivmod -> \a b ->
+    if isZero b then pairV zeroV a
+    else let lb = spineLen b
+             q = spineLen a `div` lb
+         in pairV (N q) (dropSpine (q * lb) a)
 
 consZeros :: Natural -> Val -> Val
 consZeros k (N m) = N (m + k)
