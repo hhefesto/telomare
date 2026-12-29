@@ -308,6 +308,34 @@ typedTestsWith observe dir = do
   accept "TotalRight" (byTotal "total xs" "shift (0 + x) xs && sumTotal xs")
   reject 98 "TotalRightStep" (byTotal "total xs" "shift (0 + x) xs && True") "postcondition"
   reject 98 "TotalRightOff" (byTotal "total xs + 1" "shift (0 + x) xs && sumTotal xs") "postcondition"
+  -- A failed precondition, match or nonempty claim gets the same deep
+  -- walk: verified callees unfold on a known constructor and repeated
+  -- calls share their result. Each true case stands beside a false one;
+  -- the precondition that rests on the hypothesis also without that step.
+  let byNeed call = total ++ ["need n m requires n == m", "need n m = True",
+        "sumRight xs ensures \\_ -> total xs == foldr (+) 0 xs", "sumRight [] = True", "sumRight (x:xs) = " ++ call]
+      kept body = ["nats t = map (readNat 0) (forest t)", "keep [] = []",
+        "keep (y:ys) = if y == 0 then keep ys else y:keep ys"] ++ body ++
+        ["step (_, (s, i)) = (s, [natTree (g (nats i))])"]
+      counted claim = kept ["need n m requires n == m", "need n m = n", "cnt [] = 0",
+        "cnt (y:ys) = if y == 0 then cnt ys else 1 + cnt ys", "g xs = need " ++ claim]
+      unmatched = "no alternative of this case matches"
+  accept "NeedHypothesis" (byNeed "let p = sumRight xs in need (total (x:xs)) (x + foldr (+) 0 xs)")
+  reject 97 "NeedHypothesisOff" (byNeed "let p = sumRight xs in need (total (x:xs)) (1 + x + foldr (+) 0 xs)")
+    "precondition"
+  reject 97 "NeedHypothesisStep" (byNeed "need (total (x:xs)) (x + foldr (+) 0 xs)") "precondition"
+  accept "NeedUnfolded" (counted "(cnt (0:xs)) (cnt xs)")
+  reject 97 "NeedUnfoldedOff" (counted "(cnt (1:xs)) (cnt xs)") "precondition"
+  accept "MatchUnfolded" (kept ["g xs = case keep (1:xs) of", "  (y:_) -> y"])
+  reject 92 "MatchUnfoldedOff" (kept ["g xs = case keep (0:xs) of", "  (y:_) -> y"]) unmatched
+  accept "MatchShared" (kept ["g xs = case keep xs of", "  [] -> 0", "  (_:_) -> case keep (0:xs) of", "    (z:_) -> z"])
+  reject 92 "MatchSharedOff"
+    (kept ["g xs = case keep (5:xs) of", "  [] -> 0", "  (_:_) -> case keep xs of", "    (z:_) -> z"]) unmatched
+  accept "HeadUnfolded" (kept ["g xs = head (keep (1:xs))"])
+  reject 94 "HeadUnfoldedOff" (kept ["g xs = head (keep (0:xs))"]) "expected NonEmpty"
+  accept "HeadShared" (kept ["g xs = case keep xs of", "  [] -> 0", "  (_:_) -> head (keep (0:xs))"])
+  reject 94 "HeadSharedOff" (kept ["g xs = case keep xs of", "  [] -> head (keep (0:xs))", "  (y:_) -> y"])
+    "expected NonEmpty"
   -- The same lemmas as a module. A law that calls a lemma gets its
   -- contract as a fact. The law still fails without the call, with
   -- half of the calls it needs or with a statement the lemma does not give.

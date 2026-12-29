@@ -347,6 +347,9 @@ checkBlock start fuel ((trial,(listsChecked,guards)),group,(known,sizes)) source
       ordinary = run trial sizes []
       -- A return length such as 1 + length xs also proves nonemptiness.
       retry k = k == reason Nonempty || k == reason AssertionHolds || k == reason TheoremHolds
+      -- A failed postcondition, precondition or match claim gets only the
+      -- deep walk, as every obligation can in the reference.
+      walked k = k == reason Postcondition || k == reason Precondition || k == reason Matches
       -- Last, unfold verified callees on known constructors and identify
       -- repeated calls. A lemma's recursive calls then meet the unfolded
       -- statement. The deep proof numbers its registers above the
@@ -363,7 +366,7 @@ checkBlock start fuel ((trial,(listsChecked,guards)),group,(known,sizes)) source
         _ -> outcome
   in case ordinary of
     Left (Invalid _ k _) ->
-      if trial || not (retry k || k == reason Postcondition) then ordinary
+      if trial || not (retry k || walked k) then ordinary
       else case calls fuel (Block xs result) of
         Left _ -> ordinary
         Right ids ->
@@ -374,7 +377,7 @@ checkBlock start fuel ((trial,(listsChecked,guards)),group,(known,sizes)) source
               earlier = mapMaybe (resultLength fuel []) used
               members = filter (\inst -> elem (instanceId inst) ids) group
               exact = append (mapMaybe (resultLength fuel earlier) members) earlier
-          in if k == reason Postcondition then deepen (append inductive exact) ordinary
+          in if walked k then deepen (append inductive exact) ordinary
              else if k == reason TheoremHolds then again (append inductive exact) (run False inductive [])
              else
                let lengths = append (mapMaybe (affine fuel) used) sizes
@@ -384,7 +387,7 @@ checkBlock start fuel ((trial,(listsChecked,guards)),group,(known,sizes)) source
                     -- obligations. Leave the ordinary list analysis available.
                     case run True lengths [] of
                       Right evidence -> Right evidence
-                      Left _ -> ordinary
+                      Left _ -> deepen (append lengths exact) ordinary
                   else again (append lengths exact) (run False lengths shapes)
     _ -> ordinary
 

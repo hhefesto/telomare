@@ -451,11 +451,31 @@ other test, the right-hand hypothesis stays out of the arm where the
 left operand is False, and the proof fails as in the reference.
 ListLaws writes sumShift this way.
 
+The same walk follows a failed precondition, match or nonempty claim.
+The reference proves every obligation this way: a claim (`SOblig`) and
+an alternative that must be unreachable (`SFail`) are both run by
+`execBlock` in `src/Surface/Prove.hs`, whose calls go through `call`,
+which unfolds or shares. A callee's precondition can then rest on an
+induction hypothesis or on an unfolded call, as in
+`need (cnt (0:xs)) (cnt xs)`. A case alternative is unreachable, and
+`head` gets a nonempty list, when an unfolding or a shared call shows
+the constructor:
+
+```haskell
+g xs = case keep xs of
+  [] -> 0
+  (_:_) -> head (keep (0:xs))
+```
+
+`keep (0:xs)` unfolds to `keep xs`, the call the test already split on.
+A failed nonempty claim first tries result lengths alone, as before.
+
 Only the failed block is walked again, and a failed deep walk reports
 the diagnostic reached without it. A program accepted before keeps its
 ranks and its code. The typed cases after `MapRestricted` in
 [Typed](../test/cli/Typed.hs) hold four such lemmas with false
-statements and missing steps beside them. [ListLaws](../examples/surface/ListLaws.tel)
+statements and missing steps beside them, then true and false claims of
+the other kinds. [ListLaws](../examples/surface/ListLaws.tel)
 exports five lemmas as a module, and the cases that follow check it
 and laws that call its lemmas.
 
