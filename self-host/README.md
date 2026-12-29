@@ -108,6 +108,40 @@ termination, match coverage, refinements, contracts and laws.
 Tag 91 identifies a callback that keeps growing during recursive
 specialization. Its payload names the called function.
 
+Request 18 reports [native optimizations](../docs/self-hosting.md#executable-optimization).
+Row `(0,0,123,[helpers])` precedes one `(instance,before,122,after:rule)`
+per direct target of the entry block. A change inside another function
+adds `(instance,before,124,caller:after:rule)`. Counts are static and
+argument indices start at zero. The rules are `[0]` for no
+summary, `[1,c,l,r]` for a tree fold, `[2,seed,stride]` for an
+initialized spine count, `[3,index]` for a preserved spine and
+`[4,i,j]` for the sum of two spine lengths. Fusion of two calls
+adds one `(producer,consumer,125,[loop])` row. For a group of independent
+folds or searches, the first two fields identify the first two calls
+in order. The payload starts with the loop ID and appends the remaining
+function IDs.
+For example, `(3,4,125,[8,5,6])` records folds 3, 4, 5 and 6 as loop 8.
+Readers that assumed a singleton payload for tag 125 should take its
+first element as the loop ID. The combined loop can then consume a
+shared producer. A generated loop may itself be the consumer of
+another fusion. The same function IDs can appear with different loop
+IDs for distinct input positions or caller-specific result expressions.
+A map kept separate for
+parallel batches adds `(producer,consumer,126,[])`. Fusion into a first
+projection adds `(producer,0,127,[loop])`. Selecting fields of a function
+result adds `(source,0,128,[routine])` once per generated routine. Two
+callers selecting the same fields can share a routine if its input
+fields are available from the source's current arguments. The compiler
+adapts each call as needed. Temporary call targets use IDs but produce
+no rows, so routine IDs can have gaps. A wrapper can
+request another routine for its callee. These rows appear in dependency
+order. Local decisions do not need a routine of their own.
+Row `(routine,0,129,slots)` lists the zero-based argument positions
+that now carry selected fields or zero for an unused argument. A slot
+appears once even if successive worklist visits narrow it further.
+The routine ID and arity stay the same. Readers that handle request 18
+must accept these rows and rules before upgrading BuildMain.
+
 Request 4 compiles the native step. Request 5 forecasts cost and cells,
 request 6 forecasts work and span, and request 7 forecasts just the
 instruction debit. Rebuild older copies of BuildMain and use the same
@@ -123,18 +157,30 @@ the function to the four-byte displacement following a call opcode.
 Helpers 0 through 5 denote `nl_x86_tail`, `nl_x86_cons`,
 `nl_x86_prim1`, `nl_x86_call`, `nl_x86_prim2` and `nl_x86_nodes`.
 The host still accepts helper 5 from older compilers. Helpers 6 and 7
-require version 3 and name `nl_x86_fork` and `nl_x86_claim`. Link new
+require version 3 and name `nl_x86_fork` and `nl_x86_claim`. Version 3
+helpers 8, 9 and 10 name `nl_x86_cells`, `nl_x86_state_cells` and
+`nl_x86_record_reserve`. They measure input and state separately and
+stage a successor payload bound for [stream forecasts](../docs/execution.md#forecasting-a-native-step).
+An embedding can opt in with `nl_session_set_stream_reserve(s, true)`
+before starting a matching stream. Committing a directly marshalled
+input with `nl_session_step_val` disables counting distinct pairs until
+the next successful `nl_session_seed_str`. The carried bound still applies.
+Older hosts reject these new
+relocations. Rebuild the CLI before using a compiler that emits them. Link new
 objects with the matching runtime and `-pthread`. The direct
 backend erases structural ranks. Function zero is the step. Each
 shared function has a higher number than every caller.
 
 For helper 6 the low bit of the flags selects a detached internal
 transfer. Bits 1 through 5 hold the argument count, bit 6 marks an
-ordered map element and the high bytes starting at bit 8 hold the
-number of additional operands. Those operands are the local call's
-arguments for a pair or the other heads for the first offer of a map
-batch. At a batch checkpoint the runtime roots all staged operands
-along with the original record boundary and the usual frame roots.
+ordered map element and bit 7 marks an external offer made alongside a
+local loop, which the runtime limits with its
+[credit policy](../proofs/native-recursion.md#work-and-span). The high
+bytes starting at bit 8 hold the number of additional operands. Those
+operands are the local call's arguments for a pair or the other heads
+for the first offer of a map batch. At a batch checkpoint the runtime
+roots all staged operands along with the original record boundary and
+the usual frame roots.
 
 Each call has a `MOV ESI,site` immediately before the call opcode.
 The site is a zero-based index into the function's masks. Bit `i` marks

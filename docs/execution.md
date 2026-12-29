@@ -103,6 +103,38 @@ to release dead values in active and suspended frames. Earlier collection
 can let a step fit a smaller arena than its conservative forecast.
 To inspect the generated instructions, run `objdump -dr` on the emitted object.
 
+The native host reuses logical node counts for immutable pairs across
+steps. Each occurrence of a shared subtree contributes its full size.
+A positive count below 2^63 fits directly in the existing memo table
+and stays valid until the pair is reclaimed or formatting borrows its
+entry. The formatter tags byte lengths to distinguish them from counts.
+Larger counts refer to arena cells and expire when traversal marks are
+cleared. Sweeping clears a dead pair's entry before address reuse.
+This adds no arena cells or roots.
+
+Serial streams can also reclaim cells incrementally at commit.
+The host counts physical references from the committed state and its
+size annotation. It retains the next roots before dropping the old
+ones. Only the first incoming reference activates a cell's children,
+and only the last release can free them. This works because arena
+values form immutable acyclic graphs. Temporary allocations need no
+reference updates during execution. They consume a prefix of the
+free list, whose saved links identify them at commit.
+
+The host builds this optional index after a full commit with at least
+256 live cells, provided the garbage count is at most the live count
+and the highest live address fits within twice that count. It uses
+four bytes per indexed address up to twice the live count at indexing,
+capped at the arena capacity, plus one sentinel slot. The allocation
+can persist across smaller states. A step can use it if it allocates
+at most as many cells as the previous state retained and stays within
+the indexed range. A collection during the step invalidates the index.
+Parallel sessions, rollback, unavailable index memory and steps outside
+these bounds use the full collector.
+
+Rebuild standalone executables or relink C hosts to pick up the change.
+Existing state and forecast formats are unchanged.
+
 When linking an object into a C host, use the matching
 [arena runtime](../runtime/c/newlang_arena.c), link with `-pthread` and pass the address of
 the exported `<name>_native_prog` directly to `nl_session_open_native`.
@@ -145,7 +177,14 @@ All participants share the configured cell arena. Each has its own
 thread stack, native frames and arithmetic banks outside that limit, and
 its own continuation stack of up to `--stack` words. Memory for that
 stack is only used as far as calls go.
-An offer lends half the remaining instruction credits to the child.
+An ordinary fork lends half the remaining instruction credits to the
+child. When the caller continues a recursive loop and offers a separate
+function, it budgets for up to four outstanding offers in that chain.
+With three free slots, for example, the first offer gets one seventh.
+The caller keeps four shares for the rest of the traversal. A full map batch
+aims to give each of its four lanes a quarter. Unused credits return
+at the join. These choices affect retries and speed, while the logical
+debits for a successful step stay the same.
 The caller can collect between groups of tasks and reuse the freed
 cells. If space runs short during a fork, it can discard pending work,
 refund its credits and finish from the current frame with one worker.
@@ -233,8 +272,15 @@ printf '8\n[7]\n[1,2,2]\n' | "$work/tree-time" --instructions 1
 printf '8\n[7]\n[1,2,2]\n' | "$work/length-time" --instructions 1
 ```
 
-All three inputs contain eight pairs, so Tree costs 35 debits each time.
-Their right spines have lengths 8, 1 and 3, so Length costs 19, 5 and 9.
+All three inputs contain eight pairs. Tree now returns the host size
+directly, so the step costs one debit on each input. A verified
+[weighted count](../proofs/native-recursion.md#reusing-a-boundary-size)
+can use the same optimization for state, input and pairs built from
+operands of known size. For example, [EditedTree](../bench/native/EditedTree.tel)
+weighs the updated state without traversing it. A pair with an unknown
+child still requires traversal. Rebuild steps and forecasts together.
+Existing checkpoints remain valid.
+Their right spines have lengths 8, 1 and 3, so Length costs 11, 4 and 6.
 Each prediction spends one debit. Finding a list's length can still
 require scanning its spine, and an intermediate tree may need a fresh
 node count.
@@ -305,6 +351,13 @@ fields describe a successful dispatch of the **step**.
   When the last field is zero the value printer can show the others
   as a list, for example `[1, 0, 1]` for `(1, 0, 1, 0)`.
 
+By default, the inherited reserve charges a shared subtree once per occurrence.
+The runtime computes the count once per distinct cell during a walk
+and reuses it on each incoming edge. This keeps the bound valid if
+the step resumes from a printed checkpoint with sharing expanded.
+The reported reserve can exceed the physical arena by a large factor.
+The predictor's instruction meter excludes time in this runtime walk.
+
 This experimental [calculation](../proofs/native-recursion.md) runs a
 separate program with its own resource limits. It can cost more than the
 step. It excludes input staging, result splitting, output, arithmetic
@@ -314,6 +367,27 @@ that a whole record will fit `--cells`.
 Use identical initial states, inputs and `--jobs` settings. Each successful forecast advances
 its own state as if the step succeeded. If execution refuses a record,
 resume forecasting from the actual committed state before continuing.
+
+For an uninterrupted stream, pass `--stream-reserve` to a standalone
+`.cost`, `.native-cost` or `.native-span` executable. Build the step and
+forecast together or use the same compiler, source and library bundle.
+The first record uses the ordinary reserve. From then on the runtime
+counts each ordinary pair still reachable from the committed state
+once. It charges wide numerals at each incoming edge, since a numeric
+shortcut can change how the limbs are shared.
+
+The compiler also bounds what the preceding step could have kept,
+following the successor through bindings and both arms of decisions.
+The smaller bound applies to the old payload. Input, size annotations
+and new work receive their full charges. Only the reserve field changes.
+
+**Restart both programs together when reloading a checkpoint.**
+Printing and parsing a tree can expand shared cells. Continuing an old
+forecast against that newly expanded state could underestimate space.
+Start a fresh predictor with the same `--state` as the restarted step,
+or leave the option off if checkpoints can be reloaded independently.
+If a record fails, both streams must skip it or both must retry it.
+See the [duplication example](../bench/native/README.md#measuring-the-inherited-reserve-on-a-shared-tree).
 
 For [Fibonacci](../bench/native/Fib.tel), the forecast counts pending
 calls along the deepest path. Try running the step within those limits.
@@ -418,14 +492,16 @@ Try three inputs with eight nodes each.
 
 ```sh
 telomare compile examples/surface/Length.tel --emit native-cost -o "$work/length-cost"
-telomare compile bench/native/Tree.tel --emit native-cost -o "$work/tree-cost"
+telomare compile bench/native/Subtree.tel --emit native-cost -o "$work/tree-cost"
 for run in length-cost tree-cost; do
-  printf '8\n[7]\n[1,2,2]\n' | "$work/$run" --state 42 --jobs 1 --instructions 32
+  printf '8\n[7]\n[1,2,2]\n' | "$work/$run" --state 42 --jobs 1 --instructions 34
 done
 ```
 
-Length follows only the right spine and predicts 19, 5 and 9 debits.
-Tree predicts 35 debits for each input, and 3, 4 and 7 stack words. In
+Length follows only the right spine and predicts 11, 4 and 6 debits.
+Subtree selects a projected child for a two-node command, the checkpoint
+for zero and the input otherwise. The projection keeps the traversal.
+It predicts 35 debits for each input, and 3, 4 and 7 stack words. In
 the numeral `8` every left child is empty. Consecutive frames that save
 only zeros [share one word](../proofs/native-recursion.md#the-continuation-stack),
 so counting a numeral of any size takes 3 words. The list `[1,2,2]` saves
@@ -457,7 +533,7 @@ like the one in [Fib.tel](../bench/native/Fib.tel), the forecast can
 compute an entire call tree's contribution in one pass over the ranks
 from zero to the argument. This also works [inside a map](../bench/native/README.md#predicting-parallelism-inside-a-map).
 
-For a [tree count](../bench/native/Tree.tel), the predictor measures
+For a [dynamically selected tree](../bench/native/Subtree.tel), the predictor measures
 height as well as size. A balanced tree of 1,023 pairs and the numeral
 `1023` both cost 4,095 debits and expose 1,023 forks. Their spans are
 23 and 2,049. The predictor handles each numeric subtree as a chain of
@@ -475,10 +551,9 @@ for src in examples/surface/Length.tel bench/native/TailLength.tel; do
 done
 ```
 
-The first forecast prints `(2000000000003, 2000000000003, 0, 0, 2, 1, 5, 2)`.
-The second prints `(1000000000003, 1000000000003, 0, 0, 2, 0, 5, 2)`.
-Both traversals are serial. The first resumes once per link to add one.
-The second updates its accumulator before each tail call.
+Both print `(1000000000003, 1000000000003, 0, 0, 2, 0, 5, 2)`.
+The compiler moves the increment into a tail loop in the first program.
+The second already carries its accumulator explicitly.
 
 [SumList](../bench/native/README.md#predicting-list-sums) also makes
 one tail call per link. For `(7,1000000000000)` it adds seven once

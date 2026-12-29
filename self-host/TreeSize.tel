@@ -1,0 +1,75 @@
+-- Logical sizes in the entry block are affine in the two boundary
+-- sizes. Keep the coefficients, not an expression tree: sharing a
+-- child doubles its contribution without duplicating its calculation.
+export (Size, boundarySizes, pairSize, weighted, scaled)
+import IR
+import Map
+import MachineCode
+
+data Size = Size Nat Nat Nat
+
+-- Only the entry receives these facts. Local sizes start with literals.
+boundarySizes =
+  let state = Size 0 1 0
+      input = Size 0 0 1
+  in mapFromList compare [(0,state),(1,input),(2,state),(3,input)]
+
+size facts (Constant n) = Just (Size n 0 0)
+size facts (Register i) = lookupMap compare i facts
+
+pairSize facts i a b = case (size facts a,size facts b) of
+  (Just (Size c x y),Just (Size d u v)) ->
+    insertMap compare i (Size (1+c+d) (x+u) (y+v)) facts
+  _ -> facts
+
+term _ _ 0 = (zero,[])
+term _ x 1 = (x,[])
+term i x k = (Register i,[(i,Primitive Mul (Constant k) x)])
+
+add _ (Constant 0) y = (y,[])
+add _ x (Constant 0) = (x,[])
+add i x y = (Register i,[(i,Primitive Add x y)])
+
+-- Each fold needs at most two products and two sums. Only referenced
+-- terms generate instructions, and an unweighted payload is a copy.
+linear start k (Size c x y) =
+  case (term start (Register 0) (k*x),term (start+1) (Register 1) (k*y)) of
+    ((a,l),(b,r)) -> case add (start+2) a b of
+      (total,both) -> case add (start+3) total (Constant (k*c)) of
+        (result,last) -> (result,append l (append r (append both last)))
+
+-- The residual call is on the first subtree whose shape is unknown.
+finish start p j offset factor x =
+  if factor == 0 then Just (Constant offset,[])
+  else if factor == 1 && offset == 0 then Nothing
+  else case term (start+1) (Register start) factor of
+    (scaled,mul) -> case add (start+2) scaled (Constant offset) of
+      (result,last) -> Just (result,(start,Invoke p j [x]):append mul last)
+
+-- Each known pair reduces offset + factor * F(current) to the same
+-- form on one child. Each descent follows an earlier binding in ctx.
+shared _ _ _ _ _ _ _ _ 0 = Nothing
+shared ctx start p j rule offset factor x fuel =
+  let stop a = finish start p j offset factor a
+  in case (rule,x) of
+    (_,Constant 0) -> Just (Constant offset,[])
+    ((c,l,r),Register v) -> case lookupMap compare v ctx of
+      Just (PairOf a b) ->
+        let next k child =
+              let d = offset+factor*c
+                  m = factor*k
+              in if max d m >= wide then Nothing
+                 else shared ctx start p j rule d m child (fuel-1)
+        in if sameAtom a b then next (l+r) a
+           else if sameAtom a zero then next r b
+           else if sameAtom b zero then next l a
+           else stop x
+      _ -> stop x
+    _ -> stop x
+
+weighted (k,1,1) ctx facts start p j a = fmapMaybe (linear start k) (size facts a)
+weighted rule ctx facts start p j a = shared ctx start p j rule 0 1 a (mapSize ctx+1)
+
+scaled start offset factor x = case term start x factor of
+  (product,steps) -> case add (start+1) product (Constant offset) of
+    (result,rest) -> (result,append steps rest)

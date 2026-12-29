@@ -69,6 +69,11 @@ left = project (bytes [72,139,11]) (bytes [49,192])
 invoke d symbol args =
   block [args,bytes [72,137,223,190],Fragment 9 (External symbol d),
          bytes [133,192,116,size leave],leave,load d]
+counterSymbol CountNodes = 5
+counterSymbol CountCells = 8
+counterSymbol StateCells = 9
+counterSymbol RecordReserve = 10
+
 unary d symbol = invoke d symbol (output [72,137,194,73,141,140,36] d)
 -- A nonnegative word is a numeral. SUB borrows only at zero and ADC
 -- restores it. Otherwise bit 62 separates limbs from ordinary pairs.
@@ -224,9 +229,12 @@ offer env locals d target kind args local =
         (Just i,Just xs) -> if n <= 16 && m <= 16 then post i xs else bytes []
         _ -> bytes []
   in block [wanted,immediate [15,132] (size work),arms work (bytes [])]
-notice env locals d (Offer target internal args local) =
-  offer env locals d target (if internal then 1 else 0) args local
-notice env locals d (Batch target args peers) = offer env locals d target 64 args peers
+offerFlags BinaryFork = 0
+offerFlags Detached = 1
+offerFlags Batch = 64
+offerFlags LoopFork = 128
+notice env locals d (Offer target kind args local) =
+  offer env locals d target (offerFlags kind) args local
 notice _ _ _ Joined = bytes []
 
 -- Compare the two sources in their own environments. The second
@@ -339,7 +347,7 @@ compile env locals d code = case code of
   Pass -> state d locals
   First -> environment d locals
   Second -> right d
-  CountNodes -> join (state d locals) (unary d 5)
+  Account kind -> join (state d locals) (unary d (counterSymbol kind))
   IsNumeral -> join (state d locals) (tagTest 2 149)
   IsWide -> join (state d locals) (tagTest 3 148)
   Skip 0 -> state d locals

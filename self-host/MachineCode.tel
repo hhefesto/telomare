@@ -5,8 +5,12 @@ import Map
 -- NatCode keeps a constant intact until the backend chooses its encoding.
 -- Native DivPart selects one division result. As in Project, True
 -- selects the second field (remainder), False the first (quotient).
-data Event = Offer Nat Bool (List Code) (List Code) | Batch Nat (List Code) (List Code) | Joined
-data Code = Pass | First | Second | Use Nat | Skip Nat | CountNodes | IsNumeral | IsWide
+-- The caller either runs a sibling call or continues its own loop.
+-- Detached transfers need entry compensation. Batch peers are heads.
+data OfferKind = BinaryFork | LoopFork | Detached | Batch
+data Event = Offer Nat OfferKind (List Code) (List Code) | Joined
+data Counter = CountNodes | CountCells | StateCells | RecordReserve
+data Code = Pass | First | Second | Use Nat | Skip Nat | Account Counter | IsNumeral | IsWide
           | Before Event Code | Ready | Taken | Workers
           | LetSlot Code Code | ReadSlot Nat | NatCode Nat
           | DivPart Bool Code Code
@@ -45,7 +49,7 @@ literal = NatCode
 
 plus x y = Seq (Fan x y) (Use 0)
 times x y = Seq (Fan x y) (Use 2)
-sizeOf x = Seq x CountNodes
+sizeOf x = Seq x (Account CountNodes)
 fields xs = foldr Fan nil xs
 -- Keep the environment offset compact until assembly. Rebuilding
 -- every prefix here makes a block with many live registers quadratic.
@@ -93,6 +97,5 @@ codeUses = walkCode ignoreEvent
 routineUses = walkRoutine ignoreEvent
 
 eventSymbol (Offer i _ _ _) (n,m) = (n,insertMap compare i () m)
-eventSymbol (Batch i _ _) (n,m) = (n,insertMap compare i () m)
 eventSymbol Joined m = m
 routineSymbols c = mapKeys (snd (walkRoutine eventSymbol c (0,emptyMap)))

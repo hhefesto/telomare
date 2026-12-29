@@ -83,6 +83,8 @@ struct nl_session {
   uint8_t *marks;  /* [cap + 1], 1-indexed */
   nl_val *stack;   /* [cap + 1], 1-indexed */
   nl_val *memo;    /* [cap + 1], 1-indexed */
+  uint32_t *refs;
+  int32_t indexed_live, saved_free, ref_limit;
   bool native_counts; /* memo and marks hold sizes during native execution */
 
   /* 4 arithmetic scratch banks, base 2^32 little-endian, 2*bank_words digits each. */
@@ -95,6 +97,14 @@ struct nl_session {
   nl_val state_size;
   nl_val pending_state;
   nl_val pending_size;
+
+  bool stream_reserve;
+  /* A directly supplied input may share pairs differently in the two
+     sessions. Its descendants can survive until the next reseed. */
+  bool direct_state, pending_direct;
+  /* An immediate payload bound travels with the committed state.
+     Zero means no usable bound. Neither field is an arena root. */
+  uint64_t state_bound, pending_bound;
 
   /* Decode bump arena for C outputs. */
   nl_chunk *decode_chunks;
@@ -454,7 +464,7 @@ static void go_serial(nl_session *s) {
 }
 
 static void clear_marks(nl_session *s) {
-  for (int32_t i = 1; i <= s->vm.upper; i++) s->marks[i] = 0;
+  memset(s->marks + 1, 0, (size_t)s->vm.upper);
   s->native_counts = false;
 }
 
@@ -485,6 +495,7 @@ static void trace_frame(nl_session *s, int32_t *top, const nl_native_program *p,
 
 static void collect(nl_session *s, int32_t site,
                     const nl_val *extra, int32_t extra_count) {
+  s->indexed_live = 0;
   if (site < 0 || s->native_counts) clear_marks(s);
   int32_t top = 0;
   gc_push(s, &top, s->state);
@@ -514,6 +525,8 @@ static void collect(nl_session *s, int32_t site,
       s->marks[i] = 0;
       if (i > hi) hi = i;
     } else {
+      /* A reused address must never inherit the old pair's size. */
+      s->memo[i] = 0;
       set_free_link(s, i, s->vm.next_free);
       s->vm.next_free = i;
     }
@@ -754,7 +767,8 @@ static nl_status exec_primitive(nl_session *s, int32_t site, nl_prim op, nl_val 
     if (v < NL_PAIR_TAG) { *out = (v > k) ? (v - k) : 0; return NL_OK; }
     nl_status st = load_bank(s, BANK_A, v);
     if (st != NL_OK) return st;
-    st = load_bank(s, BANK_B, k);
+    /* k is a count and can reach the pair tag, so it is not a value. */
+    st = fill_bank(s, BANK_B, k, 0);
     if (st != NL_OK) return st;
     bank_subtract(s, BANK_A, BANK_B);
     return save_bank(s, ctx, BANK_A, out);
@@ -856,7 +870,79 @@ static nl_status exec_primitive(nl_session *s, int32_t site, nl_prim op, nl_val 
 
 /* --- Node counting & staging helpers --- */
 
-static nl_status add_sizes(nl_session *s, nl_val l, nl_val r, nl_val *out) {
+/* Both measures charge every occurrence but evaluate a shared subtree
+   once. A numeral contributes its value to logical size. In the reserve
+   it contributes one cell per limb, with no charge for an immediate.
+   Tag reserve entries so clearing the marks can never make them look
+   like persistent logical sizes. The mark distinguishes a tagged
+   immediate (including bit 62) from an actual limb reference. */
+enum { NODE_COUNT = 3, CELL_COUNT = 4, WIDE_CELL_COUNT = 5,
+       ONE_USE = 8, COUNT_TAG = ONE_USE - 1, MANY_USES = UINT8_MAX & ~COUNT_TAG };
+
+static bool known_count(nl_session *s, nl_val v, bool cells, nl_val *out) {
+  if (cells) {
+    if (v < NL_PAIR_TAG) { *out = 0; return true; }
+    int32_t a = addr_of(v);
+    if (s->marks[a] == CELL_COUNT) {
+      *out = s->memo[a] & ~NL_PAIR_TAG;
+      return true;
+    }
+    if (s->marks[a] != WIDE_CELL_COUNT) return false;
+    *out = s->memo[a];
+    return true;
+  }
+  if (v == s->state) { *out = s->state_size; return true; }
+  if (!is_ordinary(v)) { *out = v; return true; }
+  int32_t a = addr_of(v);
+  if ((s->marks[a] & COUNT_TAG) != NODE_COUNT && (!s->memo[a] || s->memo[a] >= NL_PAIR_TAG))
+    return false;
+  *out = s->memo[a];
+  return true;
+}
+
+/* Only on a host retry after collection, count the incoming edges of
+   the sums we have to compute. The low three bits still describe the
+   postorder walk. Saturation pins a sum for the rest of that walk. */
+static void count_use(nl_session *s, int32_t *top, nl_val v) {
+  nl_val known;
+  if (known_count(s, v, false, &known)) return;
+  uint8_t *mark = &s->marks[addr_of(v)];
+  if (!*mark) s->stack[++*top] = v;
+  if (*mark < MANY_USES) *mark += ONE_USE;
+}
+
+static void count_uses(nl_session *s, nl_val root) {
+  int32_t top = 0;
+  count_use(s, &top, root);
+  while (top) {
+    int32_t a = addr_of(s->stack[top--]);
+    count_use(s, &top, s->vm.first[a]);
+    count_use(s, &top, s->vm.second[a]);
+  }
+}
+
+/* Only a newly computed sum owns its limbs. Numeral leaves and the
+   committed size are borrowed. Collection invalidated the free-list
+   snapshot before the retry, so we can return these limbs directly. */
+static void consume_count(nl_session *s, nl_val v) {
+  if (!is_ordinary(v)) return;
+  int32_t a = addr_of(v);
+  if (s->marks[a] < ONE_USE || s->marks[a] >= MANY_USES) return;
+  s->marks[a] -= ONE_USE;
+  nl_val sum = s->memo[a];
+  if (s->marks[a] != NODE_COUNT || sum < NL_LIMB_TAG) return;
+  s->memo[a] = 0;
+  s->marks[a] = 0;
+  while (sum) {
+    int32_t i = addr_of(sum);
+    sum = s->vm.second[i];
+    set_free_link(s, i, s->vm.next_free);
+    s->vm.next_free = i;
+    --s->vm.in_use;
+  }
+}
+
+static nl_status add_sizes(nl_session *s, int32_t a, nl_val l, nl_val r, nl_val *out) {
   if (l < NL_PAIR_TAG && r < NL_PAIR_TAG && l + r + 1ULL < NL_PAIR_TAG) {
     *out = l + r + 1ULL;
     return NL_OK;
@@ -869,50 +955,52 @@ static nl_status add_sizes(nl_session *s, nl_val l, nl_val r, nl_val *out) {
   if (st != NL_OK) return st;
   st = bank_increment(s, BANK_A, 1ULL);
   if (st != NL_OK) return st;
+  /* Both arguments are now in scratch storage. The result can reuse
+     the last child's cells even when no other cell is free. */
+  if (s->marks[a] >= ONE_USE) {
+    consume_count(s, s->vm.first[a]);
+    consume_count(s, s->vm.second[a]);
+  }
   return save_bank(s, make_ctx(CTX_STAGING), BANK_A, out);
 }
 
-static nl_status count_nodes(nl_session *s, nl_val root, nl_val *out, bool *used_marks) {
+static nl_status count_tree(nl_session *s, nl_val root, bool cells, nl_val *out, bool *used_marks) {
   *used_marks = false;
-  if (root == s->state) { *out = s->state_size; return NL_OK; }
-  if (!is_ordinary(root)) { *out = root; return NL_OK; }
-
   int32_t d = 0;
-  nl_val cur = root;
+  nl_val cur = root, total;
   for (;;) {
-    while (cur != s->state && is_ordinary(cur)) {
-      int32_t a = addr_of(cur);
-      if (s->marks[a] == 3) break;
+    while (!known_count(s, cur, cells, &total)) {
       *used_marks = true;
       s->stack[++d] = cur;
-      s->marks[a] = 1;
-      cur = s->vm.first[a];
+      int32_t a = addr_of(cur);
+      s->marks[a] = (s->marks[a] & ~COUNT_TAG) | 1;
+      /* The first word of a limb is payload, never an arena edge. */
+      cur = is_ordinary(cur) ? s->vm.first[a] : 0;
     }
     while (d > 0) {
       nl_val v = s->stack[d];
       int32_t a = addr_of(v);
-      nl_val b = s->vm.second[a];
-      if (s->marks[a] == 1) {
-        s->marks[a] = 2;
-        cur = b;
+      if ((s->marks[a] & COUNT_TAG) == 1) {
+        ++s->marks[a];
+        cur = s->vm.second[a];
         break;
-      } else {
-        nl_val lv = s->vm.first[a];
-        nl_val ls = (lv == s->state) ? s->state_size : (is_ordinary(lv) ? s->memo[addr_of(lv)] : lv);
-        nl_val rs = (b == s->state) ? s->state_size : (is_ordinary(b) ? s->memo[addr_of(b)] : b);
-        nl_val total = 0;
-        nl_status st = add_sizes(s, ls, rs, &total);
-        if (st != NL_OK) return st;
-        s->memo[a] = total;
-        s->marks[a] = 3;
-        d--;
       }
+      nl_val left = 0;
+      if (is_ordinary(v) && !known_count(s, s->vm.first[a], cells, &left))
+        return NL_ERR_INVALID_ARG;
+      nl_status st = add_sizes(s, a, left, total, &total);
+      if (st != NL_OK) return st;
+      s->memo[a] = cells ? NL_PAIR_TAG | total : total;
+      s->marks[a] = cells ? (total < NL_PAIR_TAG ? CELL_COUNT : WIDE_CELL_COUNT)
+                          : (s->marks[a] & ~COUNT_TAG) | NODE_COUNT;
+      d--;
     }
-    if (d == 0) {
-      *out = s->memo[addr_of(root)];
-      return NL_OK;
-    }
+    if (d == 0) { *out = total; return NL_OK; }
   }
+}
+
+static nl_status count_nodes(nl_session *s, nl_val root, nl_val *out, bool *used_marks) {
+  return count_tree(s, root, false, out, used_marks);
 }
 
 /* --- x86-64 native slow-path runtime helpers --- */
@@ -958,20 +1046,90 @@ nl_status nl_x86_tail(nl_session *s, uint64_t site, nl_val v, nl_val *out) {
    at every occurrence. Reuse completed counts until the next collection.
    Counting uses the GC stack itself, so a wide result that runs out of
    cells must restart after collection with the operand protected. */
-nl_status nl_x86_nodes(nl_session *s, uint64_t site, nl_val v, nl_val *out) {
+static nl_status native_count(nl_session *s, uint64_t site, nl_val v, bool cells, nl_val *out) {
   /* The node counter uses the collector's stack and mark table. */
   if (s->parallel && s->region_end >= 0) return NL_ERR_EXHAUSTED;
   go_serial(s);
   bool used_marks;
-  nl_status st = count_nodes(s, v, out, &used_marks);
+  nl_status st = count_tree(s, v, cells, out, &used_marks);
   s->native_counts |= used_marks;
   if (st == NL_ERR_EXHAUSTED) {
     nl_ctx ctx = x86_ctx(site);
     collect(s, ctx.site, &v, 1);
-    st = count_nodes(s, v, out, &used_marks);
+    st = count_tree(s, v, cells, out, &used_marks);
     s->native_counts |= used_marks;
   }
   return st;
+}
+
+nl_status nl_x86_nodes(nl_session *s, uint64_t site, nl_val v, nl_val *out) {
+  return native_count(s, site, v, false, out);
+}
+
+nl_status nl_x86_cells(nl_session *s, uint64_t site, nl_val v, nl_val *out) {
+  return native_count(s, site, v, true, out);
+}
+
+/* A matching text stream preserves ordinary pair sharing through the
+   native plan. Count each pair once, but charge every incoming edge to
+   a wide numeral. A numeric shortcut may reuse limbs the step copied.
+   Cache the width so repeated references still cost one chain walk. */
+static uint64_t payload_edge(nl_session *s, int32_t *top, nl_val v) {
+  if (v < NL_PAIR_TAG) return 0;
+  if (is_ordinary(v)) {
+    gc_push(s, top, v);
+    return 0;
+  }
+  int32_t a = addr_of(v);
+  if (s->marks[a] != CELL_COUNT) {
+    uint64_t width = 0;
+    for (; v; v = s->vm.second[addr_of(v)]) ++width;
+    s->memo[a] = NL_PAIR_TAG | width;
+    s->marks[a] = CELL_COUNT;
+  }
+  return s->memo[a] & ~NL_PAIR_TAG;
+}
+
+static uint64_t payload_cells(nl_session *s, nl_val v) {
+  if (s->native_counts) clear_marks(s);
+  s->native_counts = true;
+  int32_t top = 0;
+  /* At most two edges per pair, each with at most INT32_MAX limbs.
+     Even charging all edges this way fits an immediate numeral. */
+  uint64_t cells = payload_edge(s, &top, v);
+  while (top) {
+    int32_t a = addr_of(s->stack[top--]);
+    ++cells;
+    cells += payload_edge(s, &top, s->vm.first[a]);
+    cells += payload_edge(s, &top, s->vm.second[a]);
+  }
+  return cells;
+}
+
+/* A successful dispatch held every cell of its successor at return.
+   A compressed result has an empty successor. The host computes the
+   next size annotation separately, so only cap the state payload. */
+nl_status nl_x86_state_cells(nl_session *s, uint64_t site, nl_val v, nl_val *out) {
+  if (s->stream_reserve && !s->direct_state && v == s->state) {
+    if (s->parallel && s->region_end >= 0) return NL_ERR_EXHAUSTED;
+    go_serial(s);
+    *out = payload_cells(s, v);
+  } else {
+    nl_status st = nl_x86_cells(s, site, v, out);
+    if (st != NL_OK) return st;
+  }
+  if (s->state_bound && *out > s->state_bound)
+    *out = s->state_bound;
+  return NL_OK;
+}
+
+nl_status nl_x86_record_reserve(nl_session *s, uint64_t site, nl_val v, nl_val *out) {
+  (void)site;
+  /* An ordinary result always pays for its root, which cannot be
+     reachable from its own first child. A numeral has empty state. */
+  s->pending_bound = s->stream_reserve && v && v < NL_PAIR_TAG ? v - 1 : 0;
+  *out = v;
+  return NL_OK;
 }
 
 nl_status nl_x86_prim1(nl_session *s, uint64_t site, uint32_t prim, nl_val x, nl_val *out) {
@@ -1019,7 +1177,8 @@ nl_status nl_x86_prim2(nl_session *s, uint64_t site, uint32_t prim2,
     if (v < NL_PAIR_TAG) { *out = (v > k) ? (v - k) : 0; return NL_OK; }
     nl_status st = load_bank(s, BANK_A, v);
     if (st != NL_OK) return st;
-    st = load_bank(s, BANK_B, k);
+    /* k is a count and can reach the pair tag, so it is not a value. */
+    st = fill_bank(s, BANK_B, k, 0);
     if (st != NL_OK) return st;
     bank_subtract(s, BANK_A, BANK_B);
     return save_bank(s, ctx, BANK_A, out);
@@ -1157,6 +1316,9 @@ nl_status nl_x86_prim2(nl_session *s, uint64_t site, uint32_t prim2,
    with the generated serial transfer. No thread waits on unstarted work. */
 
 enum { NL_MAX_JOBS = 64, NL_TASK_ARGS = 16, NL_REGION = 128, NL_MIN_WORK = 256 };
+/* A chain of external offers can run ahead of an unbounded local
+   traversal. Bound both its width and its share of the meter. */
+enum { NL_LOOP_WIDTH = 4 };
 enum task_state { FREE_TASK, OFFERED, RUNNING, FINISHED };
 
 typedef struct nl_task {
@@ -1165,6 +1327,7 @@ typedef struct nl_task {
   uint64_t level, order;
   uint32_t target, count, depth;
   bool internal, batch;
+  uint8_t loop_slots; /* including this offer, zero for other kinds */
   int32_t room;
   nl_val args[NL_TASK_ARGS], result;
   int64_t budget, reserved;
@@ -1363,9 +1526,12 @@ nl_status nl_x86_fork(nl_session *s, uint64_t site, uint32_t target,
   unsigned n = (flags & 63) >> 1, local = flags >> 8;
   bool internal = (flags & 1) != 0;
   bool batch = (flags & 64) != 0;
+  bool loop = (flags & 128) != 0;
   *out = 0;
   if (!s->parallel) return NL_OK;
-  if (!target || !capacity(p) || s->vm.instructions < NL_MIN_WORK ||
+  unsigned lanes = loop && s->pending && s->pending->loop_slots
+                 ? s->pending->loop_slots - 1 : NL_LOOP_WIDTH;
+  if (!target || !lanes || !capacity(p) || s->vm.instructions < NL_MIN_WORK ||
       (!internal && s->call_depth >= 512)) return NL_OK;
   if (target > (uint32_t)s->module->body_count || n > NL_TASK_ARGS || local > NL_TASK_ARGS ||
       n > (unsigned)s->module[target].slots || (batch && (internal || !n)))
@@ -1382,7 +1548,8 @@ nl_status nl_x86_fork(nl_session *s, uint64_t site, uint32_t target,
 
   pthread_mutex_lock(&p->lock);
   int32_t room = s->region_end < 0 ? s->vm.cap - s->vm.in_use : p->remaining;
-  if (capacity(p) && room >= 2*NL_REGION && (s->region_end < 0 || room - p->threshold > h->cells)) {
+  unsigned slots = capacity(p);
+  if (slots && room >= 2*NL_REGION && (s->region_end < 0 || room - p->threshold > h->cells)) {
     if (s->region_end < 0) begin_regions(s);
     unsigned i = 0;
     while (p->tasks[i].state != FREE_TASK) ++i;
@@ -1401,9 +1568,22 @@ nl_status nl_x86_fork(nl_session *s, uint64_t site, uint32_t target,
     if (batch) ++p->stats->batch_offers;
     t->depth = s->call_depth + !internal;
     memcpy(t->args, args, n * sizeof(nl_val));
-    t->reserved = t->budget = s->vm.instructions / 2;
+    /* A local back edge can expose more siblings before this join.
+       Give one share to each available lane and keep a full group's
+       worth for the traversal. Never grow the group mid-descent. */
+    t->loop_slots = loop ? (slots < lanes ? slots : lanes) : 0;
+    int64_t loan = s->vm.instructions / (loop ? t->loop_slots + NL_LOOP_WIDTH : 2);
+    if (batch) {
+      /* The first lane carries all its peers. Reuse its share for
+         successive offers, even if a worker has already finished. */
+      if (local) loan = s->vm.instructions / (local + 1);
+      else if (t->outer && t->outer->batch && t->outer->target == target &&
+               t->outer->reserved < loan)
+        loan = t->outer->reserved;
+    }
+    t->reserved = t->budget = loan;
     s->vm.instructions -= t->budget;
-    availability(p, capacity(p) - 1);
+    availability(p, slots - 1);
     pthread_cond_signal(&p->work);
   }
   pthread_mutex_unlock(&p->lock);
@@ -1562,6 +1742,12 @@ static void close_pool(nl_pool *p) {
   pthread_mutex_destroy(&p->lock);
   free(p);
 }
+void nl_session_set_stream_reserve(nl_session *s, bool enabled) {
+  if (!s) return;
+  s->stream_reserve = enabled;
+  s->state_bound = s->pending_bound = 0;
+}
+
 nl_status nl_session_set_jobs(nl_session *s, unsigned jobs) {
   if (!s || !s->module || s->pool || !jobs || jobs > NL_MAX_JOBS)
     return NL_ERR_INVALID_ARG;
@@ -1720,6 +1906,7 @@ void nl_session_close(nl_session *s) {
   free(s->vm.second);
   free(s->marks);
   free(s->stack);
+  free(s->refs);
   free(s->memo);
   free(s->vm.frame);
   free(s->frames);
@@ -1738,11 +1925,100 @@ void nl_session_abort_marshal(nl_session *s) {
   collect(s, -1, NULL, 0);
 }
 
+/* Only committed edges count. A change from zero to one exposes a node's
+   two outgoing edges exactly once, even in a DAG. The inverse walk stops
+   at any node still reachable from the new roots. Each node can have at
+   most two edges per other cell plus two roots, which fits uint32_t. */
+static void change_edge(nl_session *s, int32_t *top, nl_val v, bool add) {
+  if (v < NL_PAIR_TAG) return;
+  uint32_t *refs = &s->refs[addr_of(v)];
+  if (add ? (*refs)++ == 0 : --(*refs) == 0)
+    s->stack[++*top] = v;
+}
+
+static void recycle(nl_session *s, int32_t a) {
+  s->memo[a] = 0;
+  s->refs[a] = s->vm.next_free;
+  set_free_link(s, a, s->vm.next_free);
+  s->vm.next_free = a;
+  --s->vm.in_use;
+}
+
+static void change_roots(nl_session *s, nl_val state, nl_val size, bool add) {
+  int32_t top = 0;
+  change_edge(s, &top, state, add);
+  change_edge(s, &top, size, add);
+  while (top) {
+    nl_val v = s->stack[top--];
+    int32_t a = addr_of(v);
+    if (is_ordinary(v)) change_edge(s, &top, s->vm.first[a], add);
+    change_edge(s, &top, s->vm.second[a], add);
+    if (!add) recycle(s, a);
+  }
+}
+
+/* Serial allocations consume a prefix of the old free list. Save its
+   links in the same table as live reference counts, so even inline
+   machine-code allocations need no write barrier. A collection or a
+   parallel region invalidates the snapshot. */
+static bool index_state(nl_session *s) {
+  /* Cover the live set and at most as many fresh cells. A large
+     configured arena need not imply a large auxiliary allocation. */
+  int32_t live = s->vm.in_use;
+  int32_t limit = live > s->vm.cap / 2 ? s->vm.cap : 2 * live;
+  if (s->vm.upper > limit) return false;
+  size_t bytes = ((size_t)limit + 1) * sizeof(*s->refs);
+  if (limit != s->ref_limit) {
+    uint32_t *refs = realloc(s->refs, bytes);
+    if (!refs) return false;
+    s->refs = refs;
+    s->ref_limit = limit;
+  }
+  memset(s->refs, 0, bytes);
+  change_roots(s, s->state, s->state_size, true);
+  for (int32_t a = s->vm.next_free; a && a <= limit; a = (int32_t)s->refs[a])
+    s->refs[a] = (uint32_t)free_link(s, a);
+  return true;
+}
+
+static void commit_changes(nl_session *s, int32_t fresh) {
+  /* Record the consumed addresses at the high end of the scratch stack.
+     Retaining can push at most fresh cells at the low end, since every
+     old cell already has a reference. Release uses the whole stack. */
+  int32_t a = s->saved_free;
+  for (int32_t i = 0; i < fresh; ++i) {
+    s->stack[s->vm.cap - i] = a;
+    int32_t next = (int32_t)s->refs[a];
+    s->refs[a] = 0;
+    a = next;
+  }
+  change_roots(s, s->pending_state, s->pending_size, true);
+  for (int32_t i = fresh; i > 0; --i) {
+    a = (int32_t)s->stack[s->vm.cap - i + 1];
+    if (!s->refs[a]) recycle(s, a);
+  }
+  change_roots(s, s->state, s->state_size, false);
+}
+
 void nl_session_commit(nl_session *s) {
   if (!s) return;
+  int32_t fresh = s->vm.in_use - s->indexed_live;
+  bool small = s->indexed_live && fresh <= s->indexed_live &&
+               s->vm.upper <= s->ref_limit && !s->pool;
+  if (small) commit_changes(s, fresh);
+  s->state_bound = s->pending_bound;
+  s->direct_state = s->pending_direct;
   s->state = s->pending_state;
   s->state_size = s->pending_size;
-  collect(s, -1, NULL, 0);
+  if (!small) {
+    int32_t before = s->vm.in_use;
+    collect(s, -1, NULL, 0);
+    /* Amortize indexing over streams with more state than garbage. */
+    if (s->pool || s->vm.in_use < 256 || before - s->vm.in_use > s->vm.in_use ||
+        !index_state(s)) return;
+  }
+  s->indexed_live = s->vm.in_use;
+  s->saved_free = s->vm.next_free;
 }
 
 void nl_session_rollback(nl_session *s) {
@@ -1760,17 +2036,21 @@ static nl_status host_split(nl_session *s, nl_val v, nl_val *fst_out, nl_val *sn
   return tail_val(s, make_ctx(CTX_STAGING), v, snd_out);
 }
 
-nl_status nl_session_step_val(nl_session *s, nl_val input, nl_val *output_out) {
+static nl_status step_value(nl_session *s, nl_val input, nl_val *output_out, bool parsed) {
   if (!s || !output_out) return NL_ERR_INVALID_ARG;
   nl_ctx stg = make_ctx(CTX_STAGING);
   nl_val count = 0;
   bool used_marks = false;
   nl_status st = count_nodes(s, input, &count, &used_marks);
   if (st != NL_OK) { nl_session_rollback(s); return st; }
-  /* Always reclaim temporary counting limbs / clear marks before staging pairs. */
-  if (used_marks) {
+  /* Parsing retains every allocated cell in the input. An immediate
+     size means all subtree sizes were immediate too, so there are no
+     temporary limbs to reclaim. Direct marshalling may leave garbage. */
+  if (is_ordinary(input) && input != s->state && (!parsed || count >= NL_PAIR_TAG)) {
     nl_val roots[2] = { input, count };
     collect(s, -1, roots, 2);
+  } else if (used_marks) {
+    clear_marks(s);
   }
 
   nl_val sizes = 0, values = 0, boundary = 0;
@@ -1782,6 +2062,7 @@ nl_status nl_session_step_val(nl_session *s, nl_val input, nl_val *output_out) {
   if (st != NL_OK) { nl_session_rollback(s); return st; }
 
   nl_val result = 0;
+  s->pending_bound = 0;
   st = native_dispatch(s, boundary, &result);
   if (st != NL_OK) { nl_session_rollback(s); return st; }
 
@@ -1800,15 +2081,21 @@ nl_status nl_session_step_val(nl_session *s, nl_val input, nl_val *output_out) {
   if (st == NL_ERR_EXHAUSTED) {
     nl_val roots[2] = { candidate, output };
     collect(s, -1, roots, 2);
+    count_uses(s, candidate);
     st = count_nodes(s, candidate, &next_size, &used_marks);
   }
   if (st != NL_OK) { nl_session_rollback(s); return st; }
   if (used_marks || s->native_counts) clear_marks(s);
 
+  s->pending_direct = s->direct_state || !parsed;
   s->pending_state = candidate;
   s->pending_size = next_size;
   *output_out = output;
   return NL_OK;
+}
+
+nl_status nl_session_step_val(nl_session *s, nl_val input, nl_val *output_out) {
+  return step_value(s, input, output_out, false);
 }
 
 /* --- Direct arena value marshalling helpers --- */
@@ -2295,7 +2582,7 @@ static nl_status wide_to_digits(nl_session *s, nl_val v, uint8_t *dbuf, size_t *
 static nl_status measure_val_bytes(nl_session *s, nl_val v, uint8_t *dbuf,
                                    size_t budget, size_t *out) {
   if (is_ordinary(v)) {
-    *out = (size_t)s->memo[addr_of(v)];
+    *out = (size_t)(s->memo[addr_of(v)] & ~NL_PAIR_TAG);
     return NL_OK;
   }
   if (v < NL_PAIR_TAG) {
@@ -2350,6 +2637,8 @@ static nl_status format_canonical_value(nl_session *s, nl_val root, int32_t outp
     return NL_OK;
   }
 
+  /* Tag byte lengths so a later node count cannot mistake them for
+     persistent sizes. The output budget is bounded by INT32_MAX. */
   /* Pass 1: measure total formatted size and classify tuple (3) vs list (4). */
   int32_t d = 0;
   nl_val cur = root;
@@ -2390,7 +2679,7 @@ static nl_status format_canonical_value(nl_session *s, nl_val root, int32_t outp
           }
           total = x + y + extra;
         }
-        s->memo[a] = (nl_val)total;
+        s->memo[a] = NL_PAIR_TAG | (nl_val)total;
         s->marks[a] = is_list ? 4 : 3;
         d--;
       }
@@ -2398,7 +2687,7 @@ static nl_status format_canonical_value(nl_session *s, nl_val root, int32_t outp
     if (d == 0) break;
   }
 
-  size_t total = (size_t)s->memo[addr_of(root)];
+  size_t total = (size_t)(s->memo[addr_of(root)] & ~NL_PAIR_TAG);
   char *buf = (char *)nl_decode_alloc(s, total + 1U);
   if (!buf) { st = NL_ERR_OOM; goto done_marks; }
 
@@ -2477,6 +2766,8 @@ nl_status nl_session_seed_str(nl_session *s, const char *utf8, size_t len, int32
   bool used_marks = false;
   st = count_nodes(s, v, &sz, &used_marks);
   if (st != NL_OK) { nl_session_rollback(s); return st; }
+  s->state_bound = 0;
+  s->direct_state = false;
   s->state = v;
   s->state_size = sz;
   collect(s, -1, NULL, 0);
@@ -2492,7 +2783,7 @@ nl_status nl_session_step_str(nl_session *s, const char *utf8, size_t len,
   nl_status st = parse_canonical_value(s, utf8, len, parse_slots, &input);
   if (st != NL_OK) { nl_session_abort_marshal(s); return st; }
   nl_val output = 0;
-  st = nl_session_step_val(s, input, &output);
+  st = step_value(s, input, &output, true);
   if (st != NL_OK) return st;
   st = format_canonical_value(s, output, output_bytes, out_data, out_len);
   if (st != NL_OK) { nl_session_rollback(s); return st; }

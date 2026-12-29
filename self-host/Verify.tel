@@ -377,8 +377,14 @@ checkBlock start fuel ((trial,(listsChecked,guards)),group,(known,sizes)) source
               earlier = mapMaybe (resultLength fuel []) used
               members = filter (\inst -> elem (instanceId inst) ids) group
               exact = append (mapMaybe (resultLength fuel earlier) members) earlier
+              -- A theorem: the hypotheses, then the layers of its folds.
+              layered = case run False inductive [] of
+                Left (Invalid _ tag _) -> case layers fuel xs used of
+                  [] -> ordinary
+                  more -> if tag == k then run False (append more sizes) [] else ordinary
+                answer -> answer
           in if walked k then deepen (append inductive exact) ordinary
-             else if k == reason TheoremHolds then again (append inductive exact) (run False inductive [])
+             else if k == reason TheoremHolds then again (append inductive exact) layered
              else
                let lengths = append (mapMaybe (affine fuel) used) sizes
                    shapes = mapMaybe shapeSummary used
