@@ -20,10 +20,11 @@ mapLength f (_:xs) = mapLength f xs
 
 -- The accumulator comes out of a left sum. Unfolding the fold from 0
 -- gives 0 + x, which is x only when x is a numeral; the elements of an
--- arbitrary list need not be, so the second call says 0 + x.
+-- arbitrary list need not be, so the second call says 0 + x. The
+-- second call stands on the right of &&: the first returns True.
 sumShift a xs ensures \_ -> foldl (+) a xs == a + foldl (+) 0 xs
 sumShift _ [] = True
-sumShift a (x:xs) = let p = sumShift (a + x) xs in let q = sumShift (0 + x) xs in p && q
+sumShift a (x:xs) = sumShift (a + x) xs && sumShift (0 + x) xs
 
 sumAppend a xs ys ensures \_ -> foldl (+) a (append xs ys) == foldl (+) (foldl (+) a xs) ys
 sumAppend _ [] _ = True

@@ -276,6 +276,49 @@ affine fuel inst =
       guesses n = map (\ps -> (n,ps)) terms
   in trySizes (take 64 fuel) inst (append (guesses 0) (guesses 1))
 
+-- An exact result length for the deep walk, as the reference proves it
+-- (Prove.checkSpine on Surface.IR.computation): on the erased body,
+-- where every proof statement and its code are gone, so the claim rests
+-- on no unproved obligation. A call to the instance itself assumes the
+-- claim, by induction on completed evaluations. A Boolean lemma returns
+-- True, of length one, so a test of its result has one feasible arm.
+erased _ [] = Just []
+erased [] _ = Nothing
+erased (_:fuel) (PackFix stmt:rest) = case stmt of
+  Assign _ _ -> fmapMaybe (\more -> PackFix stmt:more) (erased fuel rest)
+  Choose i x yes a no b -> case (erased fuel yes,erased fuel no,erased fuel rest) of
+    (Just ys,Just ns,Just more) -> Just (PackFix (Choose i x ys a ns b):more)
+    _ -> Nothing
+  _ -> erased fuel rest
+
+provedLength fuel sizes inst (offset,ps) =
+  let args = parameters inst
+      facts = initial args
+      guess = (instanceId inst,Exact offset ps)
+  in case (bodyOf inst,prediction facts (map Register args) offset ps) of
+    (Block xs result,Just n) -> case erased fuel xs of
+      Just ys ->
+        let path = Path facts Nothing Nothing (schedule ys [Size n result])
+        in case walk fuel (((False,0),(False,[])),[],([],guess:sizes,[])) inst [path] (Edges []) of
+          Right _ -> Just guess
+          Left _ -> Nothing
+      Nothing -> Nothing
+    _ -> Nothing
+
+tryLengths _ _ _ [] = Nothing
+tryLengths fuel sizes inst (guess:rest) = case provedLength fuel sizes inst guess of
+  Just entry -> Just entry
+  Nothing -> tryLengths fuel sizes inst rest
+
+-- The reference's candidates (Prove.equations) are an affine guess, the
+-- sum of the arguments and zero. Here: one or zero plus an argument or
+-- two, or plus the sum of all of them.
+resultLength fuel sizes inst =
+  let n = length (parameters inst)
+      terms = if n == 1 then [[],[0]] else if n == 2 then [[],[0],[1],[0,1]] else [[],indices n]
+      guesses k = map (\ps -> (k,ps)) terms
+  in tryLengths (take 64 fuel) sizes inst (append (guesses 1) (guesses 0))
+
 -- A successful recursive parser often returns a payload and the
 -- unconsumed suffix under a tag. Try a two-cell allowance on a unary
 -- result only after ordinary descent fails. Prove the bound on every
@@ -326,8 +369,13 @@ checkBlock start fuel ((trial,(listsChecked,guards)),group,(known,sizes)) source
         Right ids ->
           let used = filter (\inst -> elem (instanceId inst) ids) known
               inductive = append (mapMaybe induction used) sizes
-          in if k == reason Postcondition then deepen inductive ordinary
-             else if k == reason TheoremHolds then again inductive (run False inductive [])
+              -- Exact result lengths for the deep walk only: the callees
+              -- first, then the members of this group that the block calls.
+              earlier = mapMaybe (resultLength fuel []) used
+              members = filter (\inst -> elem (instanceId inst) ids) group
+              exact = append (mapMaybe (resultLength fuel earlier) members) earlier
+          in if k == reason Postcondition then deepen (append inductive exact) ordinary
+             else if k == reason TheoremHolds then again (append inductive exact) (run False inductive [])
              else
                let lengths = append (mapMaybe (affine fuel) used) sizes
                    shapes = mapMaybe shapeSummary used
@@ -337,7 +385,7 @@ checkBlock start fuel ((trial,(listsChecked,guards)),group,(known,sizes)) source
                     case run True lengths [] of
                       Right evidence -> Right evidence
                       Left _ -> ordinary
-                  else again lengths (run False lengths shapes)
+                  else again (append lengths exact) (run False lengths shapes)
     _ -> ordinary
 
 ordersFor nested fuel (listsChecked,guards) group summary =

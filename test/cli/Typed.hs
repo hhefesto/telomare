@@ -291,6 +291,23 @@ typedTestsWith observe dir = do
   reject 98 "SumAnyStart" anyStart "postcondition"
   accept "UnfoldedAssert" (annotated "1 + total ys")
   reject 96 "UnfoldedAssertOff" (annotated "2 + total ys") "annotation"
+  -- A hypothesis on the right of && counts once the left operand is
+  -- known to be True: a lemma's result has length one, proved by
+  -- induction on its erased computation. Where the left operand may be
+  -- False, the hypothesis on its right stays out of the other arm.
+  let both = ["shift a (x:xs) = shift (a + x) xs && shift (0 + x) xs"]
+      header = "shift a xs ensures \\_ -> foldl (+) a xs == " ++ shifted
+      byTotal claim call = total ++ shift shifted twoCalls ++
+        ["sumTotal xs ensures \\_ -> foldl (+) 0 xs == " ++ claim, "sumTotal [] = True", "sumTotal (x:xs) = " ++ call]
+  accept "ShiftBoth" (shift shifted both)
+  reject 98 "ShiftBothOff" (shift "a + foldl (+) 1 xs" both) "postcondition"
+  reject 98 "ShiftLeftOnly" (shift shifted ["shift a (x:xs) = shift (a + x) xs && True"]) "postcondition"
+  reject 98 "ShiftMaybeFalse" (header : "shift _ [] = False" : both) "postcondition"
+  reject 98 "ShiftTested" (shift shifted ["shift a (x:xs) = x == 0 && (shift (a + x) xs && shift (0 + x) xs)"])
+    "postcondition"
+  accept "TotalRight" (byTotal "total xs" "shift (0 + x) xs && sumTotal xs")
+  reject 98 "TotalRightStep" (byTotal "total xs" "shift (0 + x) xs && True") "postcondition"
+  reject 98 "TotalRightOff" (byTotal "total xs + 1" "shift (0 + x) xs && sumTotal xs") "postcondition"
   -- The same lemmas as a module. A law that calls a lemma gets its
   -- contract as a fact. The law still fails without the call, with
   -- half of the calls it needs or with a statement the lemma does not give.

@@ -429,6 +429,28 @@ In the example, the second arm unfolds both folds of the statement on
 already related, and linear arithmetic finishes the proof. With one
 recursive call the proof fails.
 
+A hypothesis may also stand on the right of `&&`, which is
+`if p then q else False`:
+
+```haskell
+shift a (x:xs) = shift (a + x) xs && shift (0 + x) xs
+```
+
+The right-hand call is made only when the left operand is True, so
+the walk cannot use it on the other arm. The deep walk knows that this
+arm is dead because it knows the exact length of each called result.
+This is the reference prover's rule (`checkSpine` and `equations` in
+`src/Surface/Prove.hs`). The length is one or zero, plus nothing, one
+or two arguments, or the sum of all of them. It is proved by induction
+on completed evaluations of the erased body, with every proof statement
+and its code removed, so it rests on no unproved obligation. A lemma
+that returns True on every path has length one. A False left operand is
+then impossible, and both hypotheses hold where the postcondition is
+checked. If the lemma can return False, or the left operand is any
+other test, the right-hand hypothesis stays out of the arm where the
+left operand is False, and the proof fails as in the reference.
+ListLaws writes sumShift this way.
+
 Only the failed block is walked again, and a failed deep walk reports
 the diagnostic reached without it. A program accepted before keeps its
 ranks and its code. The typed cases after `MapRestricted` in
