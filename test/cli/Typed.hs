@@ -291,6 +291,24 @@ typedTestsWith observe dir = do
   reject 98 "SumAnyStart" anyStart "postcondition"
   accept "UnfoldedAssert" (annotated "1 + total ys")
   reject 96 "UnfoldedAssertOff" (annotated "2 + total ys") "annotation"
+  -- The same lemmas as a module. A law that calls a lemma gets its
+  -- contract as a fact. The law still fails without the call, with
+  -- half of the calls it needs or with a statement the lemma does not give.
+  copyFile (example "ListLaws") (scratch "ListLaws")
+  observe (scratch "ListLaws") Accept
+  let citing law = ["import ListLaws", law]
+      sumApp cited = "law sumApp xs ys = " ++ cited ++ "sum (append xs ys) == sum xs + sum ys"
+      appAssoc cited right = "law appAssoc xs ys zs = " ++ cited ++
+        "sameNats (append (append xs ys) zs) (append xs (" ++ right ++ "))"
+      viaAssoc = "let _ = appendAssoc xs ys zs in "
+  accept "CitedSumAppend" (citing (sumApp "let p = sumAppend 0 xs ys in let q = sumShift (sum xs) ys in "))
+  reject 99 "HalfSumAppend" (citing (sumApp "let p = sumAppend 0 xs ys in ")) "postcondition"
+  accept "CitedFoldSum" (citing "law foldSum a xs = let _ = sumShift a xs in foldl (+) a xs == a + sum xs")
+  accept "CitedAppendAssoc" (citing (appAssoc viaAssoc "append ys zs"))
+  reject 99 "BareAppendAssoc" (citing (appAssoc "" "append ys zs")) "postcondition"
+  reject 99 "WrongCitedAssoc" (citing (appAssoc viaAssoc "append zs ys")) "postcondition"
+  reject 99 "WrongCitedLaw" (citing "law mapLen f xs = let _ = mapLength f xs in length (map f xs) == length xs + 1")
+    "postcondition"
   reject 99 "InheritedMap" (functional ["import FunctionalInstances",
     "implementation lose :: Traversable List where","  fmap _ _ = []",
     "  foldRight = foldr","  traverse = traverseList"]) "law lose.identity"

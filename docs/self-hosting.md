@@ -433,7 +433,9 @@ Only the failed block is walked again, and a failed deep walk reports
 the diagnostic reached without it. A program accepted before keeps its
 ranks and its code. The typed cases after `MapRestricted` in
 [Typed](../test/cli/Typed.hs) hold four such lemmas with false
-statements and missing steps beside them.
+statements and missing steps beside them. [ListLaws](../examples/surface/ListLaws.tel)
+exports five lemmas as a module, and the cases that follow check it
+and laws that call its lemmas.
 
 ## Native loop sharing
 
