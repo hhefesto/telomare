@@ -2,10 +2,14 @@
 -- each file. In particular a later sibling can shadow a library module.
 module TypedParity (typedParity, compareStream, traceNative) where
 
-import Control.Monad (unless, when)
+import Control.Concurrent (forkIO, getNumCapabilities)
+import Control.Concurrent.MVar
+import Control.Concurrent.QSem
+import Control.Exception (SomeException, finally, throwIO, try)
+import Control.Monad (forM, forM_, unless, when)
 import Data.IORef
 import System.Directory (createDirectory)
-import System.FilePath (takeBaseName, takeDirectory, takeExtension)
+import System.FilePath (takeBaseName, takeDirectory, takeExtension, takeFileName, (<.>))
 import Runtime.Value
 import Backend.X86 (linkObjects, withTempDir)
 import Backend.X86.Toolchain (compileC)
@@ -24,12 +28,17 @@ import Surface.Interp (interp)
 import Typed (Expectation(..), typedCases)
 
 typedParity :: (Val -> IO Val) -> FilePath -> [String] -> IO ()
-typedParity run dir options = do
+typedParity run dir options = withTempDir $ \copies -> do
   createDirectory dir
-  results <- newIORef []
+  pending <- newIORef []
+  workers <- getNumCapabilities
+  slots <- newQSem workers
+  output <- newMVar ()
   let (onlyRejections,names) = case options of
         "--rejects":rest -> (True,rest)
         _ -> (False,options)
+      -- The cases keep rewriting the directory, so check a copy of it as
+      -- it is now. That lets the checks run alongside the later cases.
       observe file expected = do
         let name = takeBaseName file
             selected = (null names || name `elem` names) && case expected of
@@ -40,24 +49,38 @@ typedParity run dir options = do
               Accept -> ("accept",checkBundle)
               Reject _ _ -> ("reject",checkBundle)
         when (takeExtension file == ".tel" && selected) $ do
-          putStrLn (label ++ " " ++ file)
-          case expected of
-            Reject _ message -> do
-              result <- checkFile file
-              case result of
-                Left err | message `isInfixOf` err -> pure ()
-                _ -> fail ("seed expected " ++ message ++ ", got " ++ show result)
-            Accept -> checkFile file >>= either fail (const (pure ()))
-            Stream _ _ -> pure ()
+          copy <- (copies </>) . show . length <$> readIORef pending
+          createDirectory copy
           sources <- readSources (takeDirectory file)
-          reply <- run (request name sources libraryFiles)
-          verdict <- compareReply file expected reply
-          case verdict of
-            Left reason -> putStrLn ("  mismatch " ++ reason)
-            Right _ -> pure ()
-          modifyIORef' results ((name,label,verdict):)
+          forM_ sources $ \(m,text) -> writeFile (copy </> m <.> "tel") text
+          let source = copy </> takeFileName file
+              check say = do
+                case expected of
+                  Reject _ message -> do
+                    result <- checkFile source
+                    case result of
+                      Left err | message `isInfixOf` err -> pure ()
+                      _ -> fail ("seed expected " ++ message ++ ", got " ++ show result)
+                  Accept -> checkFile source >>= either fail (const (pure ()))
+                  Stream _ _ -> pure ()
+                reply <- run (request name sources libraryFiles)
+                verdict <- compareReply say source expected reply
+                case verdict of
+                  Left reason -> say ("  mismatch " ++ reason)
+                  Right _ -> pure ()
+                pure verdict
+          done <- newEmptyMVar
+          waitQSem slots
+          _ <- forkIO $ do
+            said <- newIORef [label ++ " " ++ file]
+            result <- try (check (\line -> modifyIORef' said (line:))) `finally` signalQSem slots
+            withMVar output (\_ -> readIORef said >>= mapM_ putStrLn . reverse)
+            putMVar done (result :: Either SomeException (Either String Int))
+          modifyIORef' pending ((name,label,done):)
   typedCases observe dir
-  rows <- readIORef results
+  observed <- reverse <$> readIORef pending
+  rows <- forM observed $ \(name,label,done) ->
+    takeMVar done >>= either throwIO (\verdict -> pure (name,label,verdict))
   let missing = filter (\n -> notElem n [name | (name,_,_) <- rows]) names
       matched = [n | (_,_,Right n) <- rows]
       report label = case [r | (_,k,r) <- rows, k == label] of
@@ -72,11 +95,11 @@ typedParity run dir options = do
 -- The seed already checked the requested error text. Track whether the
 -- other compiler rejects the same source independently of wording. An
 -- unsupported form or an exhausted resource is never a source rejection.
-compareReply :: FilePath -> Expectation -> Val -> IO (Either String Int)
-compareReply file expected reply = case expected of
+compareReply :: (String -> IO ()) -> FilePath -> Expectation -> Val -> IO (Either String Int)
+compareReply say file expected reply = case expected of
   Reject expectedTag message -> case (fstV reply, map row (fromListV (sndV reply))) of
     (N 2,[(80,owner),(tag,_)]) | decodeText owner == takeBaseName file && tag == expectedTag -> do
-      putStrLn ("  diagnostic " ++ show tag ++ " for " ++ message)
+      say ("  diagnostic " ++ show tag ++ " for " ++ message)
       pure (Right 0)
     _ | accepted -> pure (Left ("accepted invalid source, expected " ++ message))
       | otherwise -> rejected
