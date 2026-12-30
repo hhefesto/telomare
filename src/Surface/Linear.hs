@@ -86,7 +86,7 @@ unsat cs = not (feasible (cs ++ map lvar vars))
 
 feasible :: [Lin] -> Bool
 feasible rows
-  | M.findWithDefault 0 M.empty bounds < 0 = False
+  | M.findWithDefault 0 [] bounds < 0 = False
   | all (>= 0) (M.elems bounds) = True  -- zero witness
   | any ((< 0) . fst) opposite = False
   | eq : _ <- [l | (0,l) <- opposite] = eliminateEquation eq live
@@ -94,9 +94,15 @@ feasible rows
   where
     -- Among parallel bounds keep the strongest. Opposite bounds with
     -- zero width give an equation whose coefficients are coprime.
-    bounds = M.fromListWith min [(a,c) | Lin a c <- map tighten rows]
-    live = [Lin a c | (a,c) <- M.toList bounds, not (M.null a)]
-    opposite = [(c+d,l) | l@(Lin a c) <- live, Just d <- [M.lookup (M.map negate a) bounds]]
+    -- Key them by coefficient lists: comparing two maps converts both
+    -- to lists, once per comparison, and this is the prover's hot loop.
+    bounds = M.fromListWith min [(M.toAscList a,c) | Lin a c <- map tighten rows]
+    entries = [(a,Lin (M.fromDistinctAscList a) c) | (a,c) <- M.toList bounds, not (null a)]
+    live = map snd entries
+    opposite = [(c+d,l) | (a,l@(Lin _ c)) <- entries, Just d <- [M.lookup (negated a) bounds]]
+
+negated :: [(Int,Integer)] -> [(Int,Integer)]
+negated = map (fmap negate)
 
 -- A primitive equation admits a unit pivot after Euclidean reduction.
 -- Replace x by x - q(other variables), a bijection on integer tuples.
@@ -142,8 +148,8 @@ project rows
     -- coefficient. The greatest feasible x gives the dual upper case.
     -- Opposite rows also cap the slack by the width of their strip.
     -- A narrow interval with large coefficients should stay cheap.
-    bounds = M.fromList [(a,c) | Lin a c <- rows]
-    cap (k,l@(Lin a c)) = case M.lookup (M.map negate a) bounds of
+    bounds = M.fromList [(M.toAscList a,c) | Lin a c <- rows]
+    cap (k,l@(Lin a c)) = case M.lookup (negated (M.toAscList a)) bounds of
       Just d -> (min k (c+d+1),l)
       Nothing -> (k,l)
     lower = map cap pos
@@ -151,7 +157,7 @@ project rows
     side = if sum (map fst lower) <= sum (map fst upper) then lower else upper
     -- Signed coordinates after elimination may no longer be naturals.
     -- Use a small interval only when explicit bounds justify it.
-    nonnegative v = maybe False (<= 0) (M.lookup (M.singleton v 1) bounds)
+    nonnegative v = maybe False (<= 0) (M.lookup [(v,1)] bounds)
     ranges = [(c `div` negate k,v) | Lin a c <- rows, c >= 0
              , all (< 0) (M.elems a), all nonnegative (M.keys a)
              , (v,k) <- M.toList a]
@@ -163,10 +169,11 @@ project rows
 
 -- | The constraints connected to a goal through shared variables.
 cone :: [Lin] -> IS.IntSet -> [Lin]
-cone cs vs0 = pick vs0 cs []
+cone cs vs0 = map fst (pick vs0 [(l, lvars l) | l <- cs] [])
   where
+    -- Each row's variables are computed once, not once per round.
     pick vs pending acc =
-      let (hit, miss) = foldr (\l (h, m) -> if IS.null (IS.intersection (lvars l) vs)
-                                              then (h, l : m) else (l : h, m)) ([], []) pending
+      let (hit, miss) = foldr (\e (h, m) -> if IS.disjoint (snd e) vs
+                                              then (h, e : m) else (e : h, m)) ([], []) pending
       in if null hit then acc
-         else pick (IS.unions (vs : map lvars hit)) miss (hit ++ acc)
+         else pick (IS.unions (vs : map snd hit)) miss (hit ++ acc)
