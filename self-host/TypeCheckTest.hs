@@ -5,6 +5,7 @@ import Data.List (isInfixOf, isPrefixOf)
 import qualified Data.Map as M
 import Text.ParserCombinators.ReadP (ReadP, eof, readP_to_S, satisfy, string, (+++))
 
+import Checks (check, runChecks)
 import Runtime.Value
 import StepCases (valid, invalid, unsupported, unchanged)
 import StepChecks
@@ -68,29 +69,34 @@ main :: IO ()
 main = do
   compiled <- loadStep "self-host/TypeMain.tel"
   examples <- exampleSources
-  let check = verify compiled
-      programs = map snd examples ++ guardedMatches ++ valid ++ shadowedProjections ++ projectedTails ++ guardedTails
-  forM_ programs $ \src -> case seed src of
-    Right (p,[sig]) | [(tags,"")] <- readP_to_S signature sig ->
-      check src (request src) 0 (listV [record p 0 (listV tags)])
-    other -> fail (src ++ " unexpected seed result " ++ show other)
-  forM_ proofPrograms $ \(src,_) ->
-    check src (request src) 0 (listV [record (Pos "" 1 1) 0 (listV (map N [3,2,5,1]))])
-  forM_ invalid $ \(src,reason,p,k,payload) -> case seed src of
-    Left e | reason `isInfixOf` e -> check src (request src) 2 (listV [record p k payload])
-    other -> fail (src ++ " unexpected seed result " ++ show other)
-  check "invalid request" (request "'\xd800") 1 zeroV
-  check "string pattern" (request "step \"a\" = x") 2 (listV [record (Pos "" 1 12) 14 (text "x")])
-  forM_ unsupported $ \(src,p,k,payload) -> check src (request src) 3 (listV [record p k payload])
-  case seed unchanged of
-    Left e | "cannot bound the recursion" `isInfixOf` e -> pure ()
-    result -> fail ("unexpected result for unchanged recursive argument " ++ show result)
-  check "resolution first" (request "step ((),_) = y") 2 (listV [record (Pos "" 1 15) 14 (text "y")])
-  -- The result is small. Checking the two shared products still has to
-  -- charge for each field before it can discard the unused pair.
-  let expanded = concat (replicate 12 "dup (") ++ "x" ++ replicate 12 ')'
-      large = "dup x = (x,x); same y = if True then y else y; step x = fst (x,same (" ++ expanded ++ "))"
-  check "branch comparison bound" (request large) 4 zeroV
-  checkBudget
+  let programs = examples ++ [(src,src) | src <- guardedMatches ++ valid ++ shadowedProjections ++ projectedTails ++ guardedTails]
+      -- Each request is an independent check. Compare with the seed
+      -- inside the check too, since that also compiles the program.
+      verifyAs name input status records = check name (verify compiled name input status records)
+      verifySource src status records = verifyAs src (request src) status records
+      seeded src expected = check src (expected (seed src))
+  runChecks [] $ do
+    forM_ programs $ \(name,src) -> check name $ case seed src of
+      Right (p,[sig]) | [(tags,"")] <- readP_to_S signature sig ->
+        verify compiled name (request src) 0 (listV [record p 0 (listV tags)])
+      other -> fail (name ++ " unexpected seed result " ++ show other)
+    forM_ proofPrograms $ \(src,_) ->
+      verifyAs ("proof " ++ src) (request src) 0 (listV [record (Pos "" 1 1) 0 (listV (map N [3,2,5,1]))])
+    forM_ invalid $ \(src,reason,p,k,payload) -> seeded src $ \result -> case result of
+      Left e | reason `isInfixOf` e -> verify compiled src (request src) 2 (listV [record p k payload])
+      other -> fail (src ++ " unexpected seed result " ++ show other)
+    verifyAs "invalid request" (request "'\xd800") 1 zeroV
+    verifyAs "string pattern" (request "step \"a\" = x") 2 (listV [record (Pos "" 1 12) 14 (text "x")])
+    forM_ unsupported $ \(src,p,k,payload) -> verifySource src 3 (listV [record p k payload])
+    check "unchanged recursive argument" $ case seed unchanged of
+      Left e | "cannot bound the recursion" `isInfixOf` e -> pure ()
+      result -> fail ("unexpected result for unchanged recursive argument " ++ show result)
+    verifyAs "resolution first" (request "step ((),_) = y") 2 (listV [record (Pos "" 1 15) 14 (text "y")])
+    -- The result is small. Checking the two shared products still has to
+    -- charge for each field before it can discard the unused pair.
+    let expanded = concat (replicate 12 "dup (") ++ "x" ++ replicate 12 ')'
+        large = "dup x = (x,x); same y = if True then y else y; step x = fst (x,same (" ++ expanded ++ "))"
+    verifyAs "branch comparison bound" (request large) 4 zeroV
+    check "budget" checkBudget
   putStrLn ("Matched " ++ show (length programs) ++ " result types and " ++ show (length invalid)
             ++ " entry or type errors.")
