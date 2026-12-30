@@ -10,6 +10,8 @@ import qualified Surface.Lexer as L
 import Data.List (intercalate, isPrefixOf, sortOn)
 import Numeric.Natural (Natural)
 
+import Checks (runChecks)
+import qualified Checks as C
 import Runtime.Value
 import Surface.Parser
 import Surface.Syntax
@@ -264,8 +266,8 @@ main = do
   let check = verify compiled
       deep = "step x = " ++ concat (replicate 128 "(x,") ++ "x" ++ replicate 128 ')'
       wide = "step (" ++ intercalate "," (replicate 128 "_") ++ ") = ()"
-      programs = map snd examples ++ naturalPrograms ++ guardedMatches ++ staticCallbacks ++ foldCallbacks ++ mapCallbacks ++
-                 consPrograms ++ rightFolds ++ reversePrograms ++ deep:wide:valid
+      programs = examples ++ [(src,src) | src <- naturalPrograms ++ guardedMatches ++ staticCallbacks ++
+                 foldCallbacks ++ mapCallbacks ++ consPrograms ++ rightFolds ++ reversePrograms ++ deep:wide:valid]
   unless (null options) $ do
     corpus <- concat <$> mapM (\dir -> map (dir </>) . filter ((== ".tel") . takeExtension)
                                          <$> listDirectory dir) ["self-host","lib"]
@@ -280,15 +282,17 @@ main = do
         fail (file ++ " status " ++ show (fstV actual) ++ ", lengths " ++
               show (length expected,length got) ++ ", first difference " ++ show (take 1 mismatch))
     putStrLn ("Matched " ++ show (length files) ++ " complete modules")
-  forM_ programs $ \src -> reference src >>= check src (request src) 0
-  forM_ errors $ \(src,status,l,c,k,payload) -> do
-    case parseTyped "Input.tel" src of
-      Left e | status == 2 && (show (Pos "Input.tel" l c) ++ ":") `isPrefixOf` e -> pure ()
-      Left e -> fail ("unexpected seed diagnostic for " ++ show src ++ " " ++ e)
-      Right _ -> fail ("unexpected seed acceptance of " ++ show src)
-    check src (request src) status (listV [record (Pos "" l c) k (listV (map N payload))])
-  forM_ [zeroV, pairV (N 2) (text "step x = x"), request "'\xd800",
-         pairV (N 1) (listV [N 39,pairV (N 1) (N 96)])] $ \input ->
-    check "invalid request" input 1 zeroV
+  -- Every request is an independent check.
+  runChecks [] $ do
+    forM_ programs $ \(name,src) -> C.check name (reference src >>= check name (request src) 0)
+    forM_ errors $ \(src,status,l,c,k,payload) -> C.check src $ do
+      case parseTyped "Input.tel" src of
+        Left e | status == 2 && (show (Pos "Input.tel" l c) ++ ":") `isPrefixOf` e -> pure ()
+        Left e -> fail ("unexpected seed diagnostic for " ++ show src ++ " " ++ e)
+        Right _ -> fail ("unexpected seed acceptance of " ++ show src)
+      check src (request src) status (listV [record (Pos "" l c) k (listV (map N payload))])
+    forM_ (zip [1 :: Int ..] [zeroV, pairV (N 2) (text "step x = x"), request "'\xd800",
+                             pairV (N 1) (listV [N 39,pairV (N 1) (N 96)])]) $ \(n,input) ->
+      C.check ("invalid request " ++ show n) (check "invalid request" input 1 zeroV)
   putStrLn ("Matched " ++ show (length programs) ++ " syntax trees and checked " ++
             show (length errors) ++ " diagnostics.")

@@ -149,9 +149,11 @@ test-suite lexer-test
 test-suite parser-test
     import:           reference-test
     type:             exitcode-stdio-1.0
+    -- Parse the independent requests on every core.
+    ghc-options:      -threaded -rtsopts -with-rtsopts=-N
     hs-source-dirs:   self-host
     main-is:          ParserCheck.hs
-    other-modules:    StepChecks
+    other-modules:    StepChecks, Checks
 
 test-suite build-test
     import:           reference-test
