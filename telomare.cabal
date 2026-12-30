@@ -186,9 +186,11 @@ test-suite inference-test
 test-suite resolver-test
     import:           reference-test
     type:             exitcode-stdio-1.0
+    -- Resolve the independent requests on every core.
+    ghc-options:      -threaded -rtsopts -with-rtsopts=-N
     hs-source-dirs:   self-host
     main-is:          ResolverCheck.hs
-    other-modules:    StepChecks
+    other-modules:    StepChecks, Checks
 
 test-suite typecheck-test
     import:           reference-test

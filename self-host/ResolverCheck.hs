@@ -8,6 +8,8 @@ import qualified Data.Map as M
 import qualified Data.Set as S
 import Numeric.Natural (Natural)
 
+import Checks (runChecks)
+import qualified Checks as C
 import Runtime.Value
 import StepChecks
 import Surface.Parser (parseTyped, typedBody)
@@ -238,22 +240,26 @@ main = do
   compiled <- loadStep "self-host/ResolveMain.tel"
   examples <- exampleSources
   let check = verify compiled
-      programs = map snd examples ++ naturalPrograms ++ guardedMatches ++ staticCallbacks ++ foldCallbacks ++ mapCallbacks ++
-                 consPrograms ++ rightFolds ++ reversePrograms ++ valid ++ shadowedProjections ++ projectedTails ++ guardedTails
-  forM_ programs $ \src -> reference src >>= check src (request src) 0
-  forM_ invalid $ \(src,p,name,previous) -> do
-    (_,result) <- seed src
-    let (reason,k,payload) = case previous of
-          Just q -> (name ++ " is bound twice in one pattern",13,position q (text name))
-          Nothing -> ("unbound name " ++ name,14,text name)
-    case resErrors result of
-      e:_ | e == show p ++ ": " ++ reason -> pure ()
-      es -> fail ("unexpected seed diagnostics " ++ show es)
-    check src (request src) 2 (listV [record p k payload])
-  -- An earlier pass takes precedence even when the pattern repeats a name.
-  check "invalid request" (request "'\xd800") 1 zeroV
-  check "missing body" (request "step (x,x) =") 2 (listV [record (Pos "" 1 13) 8 (listV [N 8])])
-  check "string pattern" (request "step \"a\" = x") 2 (listV [record (Pos "" 1 12) 14 (text "x")])
-  checkBudget
+      programs = examples ++ [(src,src) | src <- naturalPrograms ++ guardedMatches ++ staticCallbacks ++
+                 foldCallbacks ++ mapCallbacks ++ consPrograms ++ rightFolds ++ reversePrograms ++ valid ++
+                 shadowedProjections ++ projectedTails ++ guardedTails]
+      named label input status records = C.check label (check label input status records)
+  -- Every request is an independent check.
+  runChecks [] $ do
+    forM_ programs $ \(label,src) -> C.check label (reference src >>= check label (request src) 0)
+    forM_ invalid $ \(src,p,name,previous) -> C.check src $ do
+      (_,result) <- seed src
+      let (reason,k,payload) = case previous of
+            Just q -> (name ++ " is bound twice in one pattern",13,position q (text name))
+            Nothing -> ("unbound name " ++ name,14,text name)
+      case resErrors result of
+        e:_ | e == show p ++ ": " ++ reason -> pure ()
+        es -> fail ("unexpected seed diagnostics " ++ show es)
+      check src (request src) 2 (listV [record p k payload])
+    -- An earlier pass takes precedence even when the pattern repeats a name.
+    named "invalid request" (request "'\xd800") 1 zeroV
+    named "missing body" (request "step (x,x) =") 2 (listV [record (Pos "" 1 13) 8 (listV [N 8])])
+    named "string pattern" (request "step \"a\" = x") 2 (listV [record (Pos "" 1 12) 14 (text "x")])
+    C.check "budget" checkBudget
   putStrLn ("Matched " ++ show (length programs) ++ " resolved trees and " ++ show (length invalid)
             ++ " name errors.")
