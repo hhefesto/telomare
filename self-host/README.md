@@ -103,6 +103,8 @@ extensions to `--cases` for a subset. The example suite runs application
 streams with a resumed state. See [BuildCheck](BuildCheck.hs) and
 [TypedParity](TypedParity.hs). The CLI suite has one program for each
 kind of outcome and leaves the language cases to the typed suite.
+Its groups run at once as [named checks](Checks.hs). Pass part of a
+name to select some, as in `cabal test cli-test --test-options=proofs`.
 
 The native suite consists of independent [named checks](Checks.hs), run on
 every core. It prints the time each one took and lists every failure at

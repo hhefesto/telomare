@@ -9,9 +9,11 @@ import System.Exit
 import System.FilePath ((</>), getSearchPath, searchPathSeparator)
 import System.IO
 import System.Info (arch, os)
-import System.Process (CreateProcess(..), StdStream(CreatePipe), proc,
+import System.Process (CreateProcess(..), StdStream(CreatePipe), proc, readCreateProcessWithExitCode,
                        readProcessWithExitCode, waitForProcess, withCreateProcess)
 import System.Timeout (timeout)
+
+import qualified Checks as C
 
 withScratch :: (FilePath -> IO a) -> IO a
 withScratch = bracket make removeDirectoryRecursive
@@ -400,24 +402,25 @@ terminalTests dir = do
 
 -- Compare with the executable's meter, independently of native-cost.
 -- Tight limits on the predictor also catch accidental use of the fallback.
-nativeTimeTests :: ([String] -> IO ()) -> IO ()
-nativeTimeTests compile = do
+-- The programs are written by write and run by run in one directory.
+nativeTimeTests :: Run -> (FilePath -> String -> IO ()) -> ([String] -> IO ()) -> IO ()
+nativeTimeTests run write compile = do
   let sample = unlines (map show [0..15 :: Int] ++ ["[7]","[1,2,2]","[3,4]","[[1,2],3]","20"])
       compareTime name source limit = do
         let file = name ++ ".tel"
             predict = "./" ++ name ++ ".native-time"
             state = ["--state","2"]
-        writeFile file (unlines source)
+        write file (unlines source)
         compile ["compile",file]
         compile ["compile",file,"--emit","native-time"]
-        (status,_,stats) <- readProcessWithExitCode ("./" ++ name)
+        (status,_,stats) <- run ("./" ++ name)
           (state ++ ["--parallel-stats","--jobs","4"]) sample
         let measured = [drop 7 x | x <- words stats, "debits=" `isPrefixOf` x]
         unless (status == ExitSuccess && length measured == length (lines sample)) (fail stats)
-        result <- readProcessWithExitCode predict (state ++ ["--instructions",limit]) sample
+        result <- run predict (state ++ ["--instructions",limit]) sample
         unless (result == (ExitSuccess,unlines measured,"")) (fail (show (name,result,measured)))
       cheap name limit input expected = do
-        result <- readProcessWithExitCode ("./" ++ name ++ ".native-time")
+        result <- run ("./" ++ name ++ ".native-time")
           ["--instructions",limit] (input ++ "\n")
         unless (result == (ExitSuccess,expected ++ "\n","")) (fail (show (name,result)))
       fib = ["f n decreasing n", "f n = if n < 2 then n else f (n-1) + f (n-2)"]
@@ -448,13 +451,13 @@ nativeTimeTests compile = do
   cheap "Folds" "1" "1000000000000" "3000000000003"
   -- Same node count, different height. A numeral anywhere in a
   -- tree must be measured without expanding its chain of pairs.
-  writeFile "Tree.tel" (unlines
+  write "Tree.tel" (unlines
     [ "count (PackFix []) = 0", "count (PackFix (x:xs)) = 1 + count x + count (PackFix xs)"
     , "step ((_,n),(s,i)) = (s,count (if n == 2 then firstTree i else if n == 0 then s else i))" ])
   compile ["compile","Tree.tel","--emit","native-span"]
   let balanced = iterate (\x -> "(" ++ x ++ "," ++ x ++ ")") "0" !! 10
       checkSpan name limit inputs expected = do
-        result <- readProcessWithExitCode ("./" ++ name ++ ".native-span")
+        result <- run ("./" ++ name ++ ".native-span")
           ["--state","42","--jobs","4","--instructions",limit] (unlines inputs)
         unless (result == (ExitSuccess,unlines expected,"")) (fail (show (name,result)))
   checkSpan "Tree" "3000" [balanced,"1023"]
@@ -477,14 +480,14 @@ nativeTimeTests compile = do
   -- The predictor must finish even when the step would take 10^21 debits.
   compile ["compile","Two.tel","--emit","native-cost"]
   let forecast name limit state jobs inputs expected = do
-        result <- readProcessWithExitCode ("./" ++ name ++ ".native-cost")
+        result <- run ("./" ++ name ++ ".native-cost")
           ["--state",state,"--jobs",jobs,"--instructions",limit] (unlines inputs)
         unless (result == (ExitSuccess,unlines expected,"")) (fail (show (name,result)))
       checkCost = forecast "Two" "128"
   -- The same spine contributes one transfer per link, plus a resume
   -- only for the unary fold. Ordinary heads affect inherited storage.
   let compileSpine name source = do
-        writeFile (name ++ ".tel") (unlines source)
+        write (name ++ ".tel") (unlines source)
         forM_ ["native-cost","native-span"] $ \mode ->
           compile ["compile",name ++ ".tel","--emit",mode]
       lengths name source stack ticks = do
@@ -574,7 +577,7 @@ nativeTimeTests compile = do
   forecast "Count" "500" "9223372036854775808" "1" ["1"] ["(4, 0, 10, 5)"]
   -- The first call supplies a predicate and one arm's output. Only
   -- the call inside the other arm may skip the actual recurrence.
-  writeFile "Modular.tel" (unlines
+  write "Modular.tel" (unlines
     [ "go 0 x = x", "go k x = go (k-1) ((x * x + k) % 11)"
     , "step ((s,n),_) = let r = go 1 s in (s,if r == 5 then go n r else r)" ])
   compile ["compile","Modular.tel","--emit","native-cost"]
@@ -595,14 +598,14 @@ nativeTimeTests compile = do
   -- Each lane contributes its own span and depth inside the map forks.
   -- Even the largest forecast must fit without expanding those call trees.
   compile ["compile","MapFib.tel","--emit","native-span"]
-  parallel <- readProcessWithExitCode "./MapFib.native-span"
+  parallel <- run "./MapFib.native-span"
     ["--state","42","--jobs","4","--instructions","2100"] "0\n18\n24\n"
   let reports = unlines
         [ "(35, 16, 7, 6, 9, 9, 12, 9)"
         , "(158419, 52, 39603, 24, 327649, 46, 12, 9)"
         , "(2842595, 64, 710647, 30, 5823810, 58, 12, 9)" ]
   unless (parallel == (ExitSuccess,reports,"")) (fail (show parallel))
-  mapped <- readProcessWithExitCode "./MapFib"
+  mapped <- run "./MapFib"
     ["--state","42","--jobs","1","--instructions","2842595","--cells","12","--stack","58"] "24\n"
   unless (mapped == (ExitSuccess,"[46368, 75025, 121393, 196418]\n","")) (fail (show mapped))
   -- Eight lanes run side by side. A larger countdown changes each lane's
@@ -614,7 +617,7 @@ nativeTimeTests compile = do
   let counts = ["0","1000","1000000000000"]
   forecast "MapCalls" "4000" "42" "4" counts
     ["(43, 24, 20, 17)","(8043, 24, 20, 17)","(8000000000043, 24, 20, 17)"]
-  lanes <- readProcessWithExitCode "./MapCalls.native-span"
+  lanes <- run "./MapCalls.native-span"
     ["--state","42","--jobs","4","--instructions","4000"] (unlines counts)
   let laneReports = unlines
         [ "(43, 20, 8, 8, 17, 24, 20, 17)"
@@ -622,18 +625,18 @@ nativeTimeTests compile = do
         , "(8000000000043, 1000000000020, 8, 8, 73736, 24, 20, 17)" ]
   unless (lanes == (ExitSuccess,laneReports,"")) (fail (show lanes))
   -- The next countdown observes the exact result, even for native-time.
-  writeFile "Advance.tel" (unlines
+  write "Advance.tel" (unlines
     [ "go x 0 = x", "go x n = go (5+x) (n-1)"
     , "step ((s,n),_) = let r = go n s in (r,r)" ])
   compile ["compile","Advance.tel","--emit","native-time"]
   compile ["compile","Advance.tel","--emit","native-cost"]
-  advanced <- readProcessWithExitCode "./Advance.native-time"
+  advanced <- run "./Advance.native-time"
     ["--state","1000000000000","--instructions","2"] "5\n0\n"
   unless (advanced == (ExitSuccess,"1000000000003\n5000000000008\n","")) (fail (show advanced))
   forecast "Advance" "32" "1000000000000" "1" ["5","0"]
     ["(1000000000003, 0, 4, 1)","(5000000000008, 0, 4, 1)"]
   forM_ [("42","4"),("0","1")] $ \(state,cells) -> do
-    result <- readProcessWithExitCode "./Two"
+    result <- run "./Two"
       ["--state",state,"--jobs","1","--cells",cells,"--stack","46","--instructions","300099"] "24\n"
     unless (result == (ExitSuccess,"46368\n","")) (fail (show result))
   -- Output arithmetic and duplicating a value add no visits. Two
@@ -650,7 +653,7 @@ nativeTimeTests compile = do
          ("Both",("36","4"),"6765","(43781, 36, 4, 1)")] $ \(name,(stack,cells),value,report) -> do
     compile ["compile",name ++ ".tel","--emit","native-cost"]
     forecast name "80" "42" "1" ["18"] [report]
-    result <- readProcessWithExitCode ("./" ++ name)
+    result <- run ("./" ++ name)
       ["--state","42","--jobs","1","--cells",cells,"--stack",stack] "18\n"
     unless (result == (ExitSuccess,value ++ "\n","")) (fail (show (name,result)))
   forecast "Both" "80" "42" "4" ["18"] ["(43781, 36, 4, 1)"]
@@ -668,7 +671,7 @@ nativeTimeTests compile = do
   forecast "Batches" "60" "42" "4" ["48"] ["(1605363, 34, 4, 1)"]
   -- Repeating a closed pair adds to span and keeps its nesting depth.
   compile ["compile","Batches.tel","--emit","native-span"]
-  repeated <- readProcessWithExitCode "./Batches.native-span"
+  repeated <- run "./Batches.native-span"
     ["--state","42","--jobs","4","--instructions","1000"] "0\n1\n48\n1000000000000\n"
   let batches = unlines
         [ "(3, 3, 0, 0, 1, 0, 4, 1)"
@@ -676,7 +679,7 @@ nativeTimeTests compile = do
         , "(1605363, 1779, 401328, 18, 3292783, 34, 4, 1)"
         , "(33445000000000003, 37000000000003, 8361000000000000, 18, 68486998750008192, 34, 4, 1)" ]
   unless (repeated == (ExitSuccess,batches,"")) (fail (show repeated))
-  batch <- readProcessWithExitCode "./Batches"
+  batch <- run "./Batches"
     ["--state","42","--jobs","1","--cells","4","--stack","34","--instructions","1605363"] "48\n"
   unless (batch == (ExitSuccess,"248064\n","")) (fail (show batch))
   -- The extra parameter is invariant within a call but changes between
@@ -711,7 +714,7 @@ nativeTimeTests compile = do
   forecast "Branch" "80" "42" "4" ["18"] ["(27069, 36, 4, 1)"]
   let branchCost name body = do
         let file = name ++ ".tel"
-        writeFile file (unlines (fib ++ spinLoop ++
+        write file (unlines (fib ++ spinLoop ++
           ["step (_, (s,i)) = let n = readNat 0 i in " ++ body]))
         compile ["compile",file,"--emit","native-cost"]
   branchCost "Guarded" "(s,if n < 2 then 0 else f n)"
@@ -745,10 +748,14 @@ compilerTests :: FilePath -> IO ()
 compilerTests dir = do
   let source = dir </> "Invalid.tel"
       exe = dir </> "compiler"
+      -- Let a child write the script. Another check's child could inherit
+      -- a descriptor this process opened for writing and keep it open,
+      -- making every attempt to run the script fail with ETXTBSY.
       script commands = do
-        writeFile exe ("#!/bin/sh\nread -r request\n" ++ commands ++ "\n")
-        perms <- getPermissions exe
-        setPermissions exe perms {executable=True}
+        let save = "cat > \"$0\" && chmod +x \"$0\""
+        (status,_,err) <- readProcessWithExitCode "sh" ["-c",save,exe]
+          ("#!/bin/sh\nread -r request\n" ++ commands ++ "\n")
+        unless (status == ExitSuccess) (fail ("writing " ++ exe ++ ": " ++ err))
       selected = ["check",source,"--compiler",exe]
       bad args msg = check args "" (ExitFailure 1) "" [msg]
   writeFile source "law broken = False\n"
@@ -792,17 +799,24 @@ sourceTests dir = do
     forM_ ["check","stream"] $ \command ->
       check [command,file] "0\n" failed "" ["Client:" ++ position,tag]
 
+type Run = FilePath -> [String] -> String -> IO (ExitCode,String,String)
+
+-- Checks run concurrently and share the working directory, so give the
+-- directory to each child instead of changing it.
+runIn :: FilePath -> Run
+runIn dir path args = readCreateProcessWithExitCode (proc path args) {cwd = Just dir}
+
 nativeTests :: FilePath -> IO ()
 nativeTests dir = do
   let success args = do
-        (status,_,err) <- readProcessWithExitCode "telomare" args ""
+        (status,_,err) <- runIn dir "telomare" args ""
         unless (status == ExitSuccess) (fail (show (args,err)))
       source = "examples/surface/CheckedCounter.tel"
       stream = ["stream",source]
       step = dir </> "CheckedCounter.step"
       cost = dir </> "CheckedCounter.cost"
       expect file args input expected = do
-        actual <- readProcessWithExitCode file args input
+        actual <- runIn dir file args input
         unless (actual == (ExitSuccess,expected,"")) (fail (show (file,actual)))
   streaming stream
   fatalOpenPipe stream
@@ -811,27 +825,33 @@ nativeTests dir = do
   check ["build",source,"-o",dir] "" ExitSuccess (unlines [step,cost]) []
   expect step ["--state","2"] "1\n" "3\n"
   expect cost ["--state","2"] "1\n" "(1, 0, 4, 1)\n"
-  withCurrentDirectory dir $ do
-    writeFile "Identity.tel" "step (_, (s,i)) = (s,i)\n"
-    success ["compile","Identity.tel","--emit","native-cost"]
-    expect "./Identity.native-cost" [] "0\n3\n" "[1, 0, 1]\n[1, 0, 1]\n"
-    success ["compile","Identity.tel","--emit","native-span"]
-    expect "./Identity.native-span" ["--jobs","2"] "0\n3\n" "[1, 1, 0, 0, 0, 0, 1]\n[1, 1, 0, 0, 0, 0, 1]\n"
-    nativeTimeTests success
+  writeFile (dir </> "Identity.tel") "step (_, (s,i)) = (s,i)\n"
+  success ["compile","Identity.tel","--emit","native-cost"]
+  expect "./Identity.native-cost" [] "0\n3\n" "[1, 0, 1]\n[1, 0, 1]\n"
+  success ["compile","Identity.tel","--emit","native-span"]
+  expect "./Identity.native-span" ["--jobs","2"] "0\n3\n" "[1, 1, 0, 0, 0, 0, 1]\n[1, 1, 0, 0, 0, 0, 1]\n"
+  nativeTimeTests (runIn dir) (writeFile . (dir </>)) success
 
 main :: IO ()
 main = do
   -- Cabal can put the executable on PATH as a relative directory, which
-  -- stops working once a check changes to its scratch directory.
+  -- stops working for children started in a scratch directory.
   path <- getSearchPath >>= mapM makeAbsolute
   setEnv "PATH" (intercalate [searchPathSeparator] path)
+  -- Report each group as it finishes, even through a pipe.
+  hSetBuffering stdout LineBuffering
   args <- getArgs
-  case args of
-    ["--content-store"] -> storeTests
-    ["--native"] -> withScratch nativeTests
-    ["--prelude-examples"] -> preludeExamples
-    [] -> allTests
-    _ -> fail "expected --content-store, --native, --prelude-examples or no arguments"
+  -- The older flags select groups. Any other argument selects the
+  -- checks whose names contain it.
+  let select "--content-store" = Right "store/"
+      select "--native" = Right "native"
+      select "--prelude-examples" = Right "prelude"
+      select arg | "-" `isPrefixOf` arg = Left arg
+                 | otherwise = Right arg
+  case mapM select args of
+    Right patterns -> C.runChecks patterns allTests
+    Left arg -> fail ("unknown option " ++ arg ++ ", expected --content-store, --native, "
+                      ++ "--prelude-examples or parts of check names")
 
 preludeExamples :: IO ()
 preludeExamples =
@@ -840,18 +860,19 @@ preludeExamples =
     (code,out,err) <- readProcessWithExitCode "telomare" ["test",file,"--no-cache"] ""
     unless (code == ExitSuccess) (fail (file ++ "\n" ++ out ++ err))
 
-storeTests :: IO ()
-storeTests = do
-  withScratch contentStore
-  when (arch == "x86_64" && os == "linux") (withScratch entryStore)
-
-allTests :: IO ()
+-- Each group works in its own scratch directory, so the groups can run at
+-- once. The store groups take the longest. They pass --store, which uses
+-- the embedded compiler even when TELOMARE_COMPILER is set.
+allTests :: C.Checks ()
 allTests = do
-  withScratch compilerTests
-  withScratch terminalTests
-  storeTests
-  preludeExamples
-  when (arch == "x86_64" && os == "linux") $ do
-    withScratch proofStore
-    withScratch sourceTests
-    withScratch nativeTests
+  when native $ C.check "proofs" (withScratch proofStore)
+  C.section "store" $ do
+    C.check "content" (withScratch contentStore)
+    when native $ C.check "entry" (withScratch entryStore)
+  when native $ do
+    C.check "native" (withScratch nativeTests)
+    C.check "source" (withScratch sourceTests)
+  C.check "compiler" (withScratch compilerTests)
+  C.check "terminal" (withScratch terminalTests)
+  C.check "prelude" preludeExamples
+  where native = arch == "x86_64" && os == "linux"
