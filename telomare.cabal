@@ -167,10 +167,11 @@ test-suite build-test
 test-suite frontend-test
     import:           reference-test
     type:             exitcode-stdio-1.0
-    ghc-options:      -rtsopts -with-rtsopts=-A64m
+    -- Interpret the independent programs on every core.
+    ghc-options:      -threaded -rtsopts "-with-rtsopts=-A64m -N"
     hs-source-dirs:   self-host
     main-is:          FrontCheck.hs
-    other-modules:    StepChecks, SourceBundle, FrontReply
+    other-modules:    StepChecks, SourceBundle, FrontReply, Checks
 
 test-suite inference-test
     import:           reference-test
