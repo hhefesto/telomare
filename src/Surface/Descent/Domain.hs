@@ -13,6 +13,7 @@ import qualified Data.IntMap as IM
 import qualified Data.IntSet as IS
 import Data.List (inits)
 import qualified Data.Map.Strict as M
+import qualified Data.Map.Merge.Strict as Merge
 import Data.Maybe (isJust, listToMaybe, mapMaybe)
 import Numeric.Natural (Natural)
 
@@ -34,11 +35,14 @@ empty = Facts M.empty M.empty
 type Edge = Maybe Facts
 
 -- Sequential composition accumulates facts, rejecting contradictions.
+-- Each map is merged in one pass that stops at the first contradiction.
 refine :: Facts -> Facts -> Edge
-refine (Facts a xs) (Facts b ys)
-  | or (M.intersectionWith (/=) a b) = Nothing
-  | or (M.intersectionWith IS.disjoint xs ys) = Nothing
-  | otherwise = Just (Facts (M.union a b) (M.unionWith IS.intersection xs ys))
+refine (Facts a xs) (Facts b ys) =
+  Facts <$> combine (\p q -> if p == q then Just p else Nothing) a b
+        <*> combine (\s t -> let u = IS.intersection s t in if IS.null u then Nothing else Just u) xs ys
+  where
+    combine f = Merge.mergeA Merge.preserveMissing Merge.preserveMissing
+                             (Merge.zipWithAMatched (const f))
 
 meet :: Edge -> Edge -> Edge
 meet x y = do
