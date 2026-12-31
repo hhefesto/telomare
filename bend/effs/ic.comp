@@ -1,0 +1,653 @@
+// IC, on the GPU
+// =============
+
+// nt.reduce's loop (bend/effs/ic.c) as a Vulkan compute shader (P8 N5):
+// IC.bend's loop on a copy of the same net, eight words per agent, with the
+// same free list, the same LIFO stack of pairs and every rule ic.c fires,
+// in IC.bend's order. One invocation runs it (N5.1), so the net it leaves is
+// the one C's loop leaves, word for word. ic.c's host (TELOMARE_IC_LOOP=gpu)
+// copies the net in, dispatches this until it stops, and copies it back.
+//
+// What differs from ic.c is the room: a shader cannot grow its buffers. The
+// net has `room` agents (more than the net's cap), guided copying `jcap` and
+// `vcap` words. Before a rule, the loop stops (state 3) when the net may not
+// hold what the rule makes, for the host to give it more room and go on; a
+// step that passes the room anyway (guided copying's size is known only as
+// it copies) sets `full` and stops, and the host starts the call over from
+// its input with more room. And a dispatch stops after `slice` pops (state
+// 1), for the host to dispatch it again: a dispatch that runs for seconds
+// loses the device. The stack's high-water mark goes back too, so the host
+// can grow its net as C's grow would have.
+//
+// The parts between `// <generated NAME>` and `// </generated>` are printed
+// by bend/dev/genic.bend, from IC.bend's rule.of and Rules.bend's table, as
+// ic.c's are; genic also compiles this file and prints its SPIR-V into
+// ic.c. What is written here by hand is the machine under the rules.
+
+#version 450
+
+layout(local_size_x = 1) in;
+
+#define u32 uint
+
+// <generated dispatch-glsl>
+#define NT_ROOT 1u
+#define NT_EXT 2u
+#define NT_ERA 3u
+#define NT_ZERO 4u
+#define NT_GATE 5u
+#define NT_CONST 6u
+#define NT_REF 7u
+#define NT_PAIR 8u
+#define NT_ABORTED 9u
+#define NT_DUP 10u
+#define NT_SPLIT 11u
+#define NT_SETENV 12u
+#define NT_APPLY 13u
+#define NT_SCRUT 14u
+#define NT_LEFT 16u
+#define NT_RIGHT 17u
+#define NT_STUCK 18u
+#define NT_KINDS 19u
+
+// The rules, numbered as ic.c's enum numbers them. NT_BEND: left to Bend.
+#define NT_NONE 0u
+#define NT_BEND 1u
+#define NT_SETENV_PAIR 2u
+#define NT_PASS 3u
+#define NT_APPLY_REF 4u
+#define NT_AWAIT_GATE 5u
+#define NT_PASS_APP 6u
+#define NT_SELECT_GATE 7u
+#define NT_SCRUT_PAIR 8u
+#define NT_PROJECT_LEFT 9u
+#define NT_PROJECT_RIGHT 10u
+#define NT_SPLIT_PAIR 11u
+#define NT_SPLIT_ZERO 12u
+#define NT_SPLIT_ABORTED 13u
+#define NT_SPLIT_STUCK 14u
+#define NT_ERA_PAIR 15u
+#define NT_ERA_ABORTED 16u
+#define NT_ERA_LEAF 17u
+#define NT_DUP_PLANNED 18u
+#define NT_DUP_ABORTED 19u
+#define NT_DUP_DUP 20u
+#define NT_DUP_LEAF 21u
+#define NT_OPEN 22u
+
+// IC.bend's rule.of, row ka and column kb: the rule, or 128 plus the rule
+// for (kb, ka) when (ka, kb) has none.
+const u32 nt_rule[] = u32[](
+  0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+  0u, 128u, 128u, 128u, 128u, 128u, 128u, 128u, 128u, 128u, 128u, 128u, 128u, 128u, 128u, 0u, 128u, 128u, 128u,
+  0u, 128u, 128u, 128u, 128u, 128u, 128u, 128u, 128u, 128u, 128u, 128u, 128u, 128u, 128u, 0u, 128u, 128u, 128u,
+  0u, 128u, 128u, 128u, 17u, 17u, 17u, 17u, 15u, 16u, 128u, 128u, 128u, 128u, 128u, 0u, 128u, 128u, 17u,
+  0u, 128u, 128u, 145u, 128u, 128u, 128u, 128u, 128u, 128u, 149u, 140u, 129u, 129u, 135u, 0u, 131u, 131u, 128u,
+  0u, 128u, 128u, 145u, 128u, 128u, 128u, 128u, 128u, 128u, 149u, 129u, 129u, 133u, 129u, 0u, 129u, 129u, 128u,
+  0u, 128u, 128u, 145u, 128u, 128u, 128u, 128u, 128u, 128u, 149u, 150u, 150u, 150u, 150u, 0u, 150u, 150u, 128u,
+  0u, 128u, 128u, 145u, 128u, 128u, 128u, 128u, 128u, 128u, 149u, 129u, 129u, 132u, 129u, 0u, 129u, 129u, 128u,
+  0u, 128u, 128u, 143u, 128u, 128u, 128u, 128u, 128u, 128u, 146u, 139u, 130u, 129u, 136u, 0u, 137u, 138u, 128u,
+  0u, 128u, 128u, 144u, 128u, 128u, 128u, 128u, 128u, 128u, 147u, 141u, 131u, 134u, 131u, 0u, 131u, 131u, 128u,
+  0u, 128u, 128u, 128u, 21u, 21u, 21u, 21u, 18u, 19u, 20u, 128u, 128u, 128u, 128u, 0u, 128u, 128u, 21u,
+  0u, 128u, 128u, 128u, 12u, 1u, 22u, 1u, 11u, 13u, 128u, 128u, 128u, 128u, 128u, 0u, 128u, 128u, 14u,
+  0u, 128u, 128u, 128u, 1u, 1u, 22u, 1u, 2u, 3u, 128u, 128u, 128u, 128u, 128u, 0u, 128u, 128u, 3u,
+  0u, 128u, 128u, 128u, 1u, 5u, 22u, 4u, 1u, 6u, 128u, 128u, 128u, 128u, 128u, 0u, 128u, 128u, 6u,
+  0u, 128u, 128u, 128u, 7u, 1u, 22u, 1u, 8u, 3u, 128u, 128u, 128u, 128u, 128u, 0u, 128u, 128u, 3u,
+  0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+  0u, 128u, 128u, 128u, 3u, 1u, 22u, 1u, 9u, 3u, 128u, 128u, 128u, 128u, 128u, 0u, 128u, 128u, 3u,
+  0u, 128u, 128u, 128u, 3u, 1u, 22u, 1u, 10u, 3u, 128u, 128u, 128u, 128u, 128u, 0u, 128u, 128u, 3u,
+  0u, 128u, 128u, 145u, 128u, 128u, 128u, 128u, 128u, 128u, 149u, 142u, 131u, 134u, 131u, 0u, 131u, 131u, 128u
+);
+// </generated>
+
+// Internal errors (IC.bend's `fail` messages), as ic.c names them.
+#define NT_WHY_PAIR   1u
+#define NT_WHY_COPIES 2u
+
+// The agents' words, the template store, guided copying's jobs and copies.
+layout(std430, binding = 0) buffer Agents { u32 M[]; };
+layout(std430, binding = 1) buffer Store { u32 T[]; };
+layout(std430, binding = 2) buffer Jobs { u32 JS[]; };
+layout(std430, binding = 3) buffer Vals { u32 VS[]; };
+
+// The control words, in and out (ic.c's NtgCtl). state: 0 stopped (no
+// pair, a rule failed, or Bend's pair next), 1 the slice ran out, 2 full,
+// 3 the next rule wants more room for the net (its pair stays stacked);
+// full: what ran out (1 the net, 2 the jobs, 4 the copies).
+layout(std430, binding = 4) buffer Ctl {
+  u32 c_sp, c_bump, c_free, c_label, c_fuel, c_err, c_why, c_state;
+  u32 c_room, c_jcap, c_vcap, c_slice, c_spmax, c_pops, c_full;
+};
+
+// The state, kept in the invocation's own variables while the loop runs.
+u32 sp, bump, free_, label, fuel, err, why, spmax, room, jn, vn, jcap, vcap, full;
+
+// The net
+// -------
+
+// alloc: the last agent freed, else the next unused one; past the room,
+// full (agent 0, never used, takes the rule's writes until the loop stops;
+// the host throws the run away).
+u32 nt_alloc(u32 k, u32 a, u32 b) {
+  u32 id;
+  if (free_ != 0u) {
+    id = free_;
+    free_ = M[id * 8u + 1u];
+  } else {
+    if (bump >= room) {
+      full |= 1u;
+      return 0u;
+    }
+    id = bump;
+    bump = id + 1u;
+  }
+  M[id * 8u] = k;
+  M[id * 8u + 4u] = a;
+  M[id * 8u + 5u] = b;
+  return id;
+}
+
+// delete: the agent's kind cleared, and it heads the free list.
+void nt_delete(u32 n) {
+  M[n * 8u + 1u] = free_;
+  M[n * 8u] = 0u;
+  free_ = n;
+}
+
+void nt_push(u32 a, u32 b) {
+  if (sp >= room) {
+    full |= 1u;
+    return;
+  }
+  M[sp * 8u + 6u] = a;
+  M[sp * 8u + 7u] = b;
+  sp += 1u;
+  spmax = max(spmax, sp);
+}
+
+u32 nt_idx(u32 p) {
+  return (p >> 2u) * 8u + 1u + (p & 3u);
+}
+
+// connect: p wired to q; two principal ports meeting are an active pair.
+void nt_connect(u32 p, u32 q) {
+  M[nt_idx(p)] = q;
+  M[nt_idx(q)] = p;
+  if ((p & 3u) == 0u && (q & 3u) == 0u) {
+    u32 a = p >> 2u;
+    u32 b = q >> 2u;
+    if (M[a * 8u] > 2u && M[b * 8u] > 2u) {
+      nt_push(a, b);
+    }
+  }
+}
+
+// spend: one interaction, or the error that fuel ran out.
+void nt_spend() {
+  if (fuel == 0u) {
+    err = 1u;
+  } else {
+    fuel -= 1u;
+  }
+}
+
+void nt_del2(u32 n, u32 m) {
+  nt_delete(n);
+  nt_delete(m);
+}
+
+void nt_fail(u32 w) {
+  err = 2u;
+  why = w;
+}
+
+// Instantiation (IC.bend's `instantiate`; the store's layout is described
+// there).
+u32 nt_tr(u32 p, u32 e, u32 env, u32 res, u32 map) {
+  if ((p >> 2u) == e) {
+    return (p & 3u) == 0u ? env : res;
+  }
+  return T[map + (p >> 2u)] * 4u + (p & 3u);
+}
+
+void nt_instantiate(u32 tid, u32 env, u32 res) {
+  u32 map  = T[1];
+  u32 off  = T[2u + tid];
+  u32 k    = T[off];
+  u32 e    = T[off + 1u];
+  u32 l    = T[off + 2u];
+  u32 w    = T[off + 3u];
+  u32 base = label;
+  label += l;
+  for (u32 i = 0u; i < k; i += 1u) {
+    if (i != e) {
+      u32 at = off + 4u + 3u * i;
+      u32 kk = T[at];
+      T[map + i] = nt_alloc(kk, kk == NT_DUP ? T[at + 1u] + base : T[at + 1u], T[at + 2u]);
+    }
+  }
+  u32 at = off + 4u + 3u * k;
+  for (u32 j = 0u; j < w && full == 0u; j += 1u, at += 2u) {
+    u32 p = nt_tr(T[at], e, env, res, map);
+    u32 q = nt_tr(T[at + 1u], e, env, res, map);
+    nt_connect(p, q);
+  }
+}
+
+// Guided copying (IC.bend's `region`): copy what the shapes vouch for and
+// is materialized, agent by agent, a Dup of label l at every frontier.
+
+#define NT_JOB_PAIR 0xFFFFFFFFu
+
+void nt_job(u32 s, u32 p) {
+  if (jn + 2u > jcap) {
+    full |= 2u;
+    return;
+  }
+  JS[jn] = s;
+  JS[jn + 1u] = p;
+  jn += 2u;
+}
+
+void nt_val(u32 v) {
+  if (vn + 1u > vcap) {
+    full |= 4u;
+    return;
+  }
+  VS[vn] = v;
+  vn += 1u;
+}
+
+void nt_region(u32 l) {
+  while (jn > 0u && full == 0u) {
+    jn -= 2u;
+    u32 s = JS[jn];
+    u32 p = JS[jn + 1u];
+    if (s == NT_JOB_PAIR) {
+      if (vn < 4u) {
+        nt_fail(NT_WHY_PAIR);
+        jn = 0u;
+        return;
+      }
+      u32 b1 = VS[vn - 1u];
+      u32 b2 = VS[vn - 2u];
+      u32 a1 = VS[vn - 3u];
+      u32 a2 = VS[vn - 4u];
+      vn -= 4u;
+      u32 p1 = nt_alloc(NT_PAIR, 0u, 0u);
+      u32 p2 = nt_alloc(NT_PAIR, 0u, 0u);
+      nt_connect(p1 * 4u + 1u, a1);
+      nt_connect(p1 * 4u + 2u, b1);
+      nt_connect(p2 * 4u + 1u, a2);
+      nt_connect(p2 * 4u + 2u, b2);
+      nt_val(p2 * 4u);
+      nt_val(p1 * 4u);
+      continue;
+    }
+    u32 tag = T[s];
+    u32 n   = p >> 2u;
+    u32 k   = M[n * 8u];
+    bool material = (p & 3u) == 0u;
+    if (material && (k == NT_CONST || (tag == 1u && k == NT_ZERO) || (tag == 2u && k == NT_REF))) {
+      u32 a = M[n * 8u + 4u];
+      u32 b = M[n * 8u + 5u];
+      nt_delete(n);
+      u32 c1 = nt_alloc(k, a, b);
+      u32 c2 = nt_alloc(k, a, b);
+      nt_val(c2 * 4u);
+      nt_val(c1 * 4u);
+    } else if (material && k == NT_PAIR && (tag == 1u || tag == 4u)) {
+      u32 s1 = tag == 1u ? s : s + 2u;
+      u32 s2 = tag == 1u ? s : T[s + 1u];
+      u32 q1 = M[n * 8u + 2u];
+      u32 q2 = M[n * 8u + 3u];
+      nt_delete(n);
+      nt_job(NT_JOB_PAIR, 0u);
+      nt_job(s2, q2);
+      nt_job(s1, q1);
+    } else {
+      u32 d = nt_alloc(NT_DUP, l, 0u);
+      nt_connect(d * 4u, p);
+      nt_val(d * 4u + 2u);
+      nt_val(d * 4u + 1u);
+    }
+  }
+}
+
+// The rules
+// ---------
+
+// A pair is (n, i) meeting (m, j), n first, as IC.bend's apply.rule has it.
+struct NtI {
+  u32 k, a, b, p1, p2;
+};
+
+NtI nt_info(u32 n) {
+  return NtI(M[n * 8u], M[n * 8u + 4u], M[n * 8u + 5u], M[n * 8u + 2u], M[n * 8u + 3u]);
+}
+
+void nt_dup_closure(u32 s, u32 n, NtI i, u32 m) {
+  nt_spend();
+  nt_delete(n);
+  jn = 0u;
+  vn = 0u;
+  nt_job(s, m * 4u);
+  nt_region(i.a);
+  if (full != 0u) {
+    return;
+  }
+  if (vn < 2u) {
+    nt_fail(NT_WHY_COPIES);
+    return;
+  }
+  u32 c1 = VS[vn - 1u];
+  u32 c2 = VS[vn - 2u];
+  nt_connect(c1, i.p1);
+  nt_connect(c2, i.p2);
+}
+
+// A constant's part, word w: 0 as itself, a pair as a constant.
+u32 nt_const_node(u32 w) {
+  return w == 0u ? nt_alloc(NT_ZERO, 0u, 0u) : nt_alloc(NT_CONST, w, 0u);
+}
+
+// plan.of: where the plan of a pair headed at port p is, when p is a
+// materialized code pointer whose code has one; else 0.
+u32 nt_plan_of(u32 p) {
+  u32 h = p >> 2u;
+  if ((p & 3u) == 0u && M[h * 8u] == NT_REF) {
+    return T[2u + T[0] + M[h * 8u + 4u]];
+  }
+  return 0u;
+}
+
+// <generated rules-glsl>
+void nt_dup_pair(u32 n, NtI i, u32 m, NtI j) {
+  nt_spend();
+  nt_del2(n, m);
+  u32 p1 = nt_alloc(NT_PAIR, 0, 0);
+  u32 p2 = nt_alloc(NT_PAIR, 0, 0);
+  u32 dl = nt_alloc(NT_DUP, i.a, 0);
+  u32 dr = nt_alloc(NT_DUP, i.a, 0);
+  nt_connect(dl * 4, j.p1);
+  nt_connect(dr * 4, j.p2);
+  nt_connect(p1 * 4 + 1, dl * 4 + 1);
+  nt_connect(p1 * 4 + 2, dr * 4 + 1);
+  nt_connect(p2 * 4 + 1, dl * 4 + 2);
+  nt_connect(p2 * 4 + 2, dr * 4 + 2);
+  nt_connect(p1 * 4, i.p1);
+  nt_connect(p2 * 4, i.p2);
+}
+
+void nt_apply(u32 r, u32 n, NtI i, u32 m, NtI j) {
+  switch (r) {
+    case NT_SETENV_PAIR: {
+      nt_spend();
+      nt_del2(n, m);
+      u32 ap = nt_alloc(NT_APPLY, 0, 0);
+      nt_connect(ap * 4, j.p1);
+      nt_connect(ap * 4 + 1, j.p2);
+      nt_connect(ap * 4 + 2, i.p1);
+      return;
+    }
+    case NT_PASS: {
+      nt_spend();
+      nt_delete(n);
+      nt_connect(m * 4, i.p1);
+      return;
+    }
+    case NT_APPLY_REF: {
+      nt_spend();
+      nt_del2(n, m);
+      nt_instantiate(j.a, i.p1, i.p2);
+      return;
+    }
+    case NT_AWAIT_GATE: {
+      nt_spend();
+      nt_del2(n, m);
+      u32 sc = nt_alloc(NT_SCRUT, 0, 0);
+      nt_connect(sc * 4, i.p1);
+      nt_connect(sc * 4 + 1, i.p2);
+      return;
+    }
+    case NT_PASS_APP: {
+      nt_spend();
+      nt_delete(n);
+      u32 e = nt_alloc(NT_ERA, 0, 0);
+      nt_connect(e * 4, i.p1);
+      nt_connect(m * 4, i.p2);
+      return;
+    }
+    case NT_SELECT_GATE: {
+      nt_spend();
+      nt_del2(n, m);
+      u32 sel = nt_alloc(NT_REF, 0, 4294967294u);
+      nt_connect(sel * 4, i.p1);
+      return;
+    }
+    case NT_SCRUT_PAIR: {
+      nt_spend();
+      nt_del2(n, m);
+      u32 el = nt_alloc(NT_ERA, 0, 0);
+      u32 er = nt_alloc(NT_ERA, 0, 0);
+      nt_connect(el * 4, j.p1);
+      nt_connect(er * 4, j.p2);
+      u32 sel = nt_alloc(NT_REF, 1, 4294967293u);
+      nt_connect(sel * 4, i.p1);
+      return;
+    }
+    case NT_PROJECT_LEFT: {
+      nt_spend();
+      nt_del2(n, m);
+      u32 e = nt_alloc(NT_ERA, 0, 0);
+      nt_connect(e * 4, j.p2);
+      nt_connect(j.p1, i.p1);
+      return;
+    }
+    case NT_PROJECT_RIGHT: {
+      nt_spend();
+      nt_del2(n, m);
+      u32 e = nt_alloc(NT_ERA, 0, 0);
+      nt_connect(e * 4, j.p1);
+      nt_connect(j.p2, i.p1);
+      return;
+    }
+    case NT_SPLIT_PAIR: {
+      nt_spend();
+      nt_del2(n, m);
+      nt_connect(j.p1, i.p1);
+      nt_connect(j.p2, i.p2);
+      return;
+    }
+    case NT_SPLIT_ZERO: {
+      nt_spend();
+      nt_del2(n, m);
+      u32 c1 = nt_alloc(NT_ZERO, 0, 0);
+      u32 c2 = nt_alloc(NT_ZERO, 0, 0);
+      nt_connect(c1 * 4, i.p1);
+      nt_connect(c2 * 4, i.p2);
+      return;
+    }
+    case NT_SPLIT_ABORTED: {
+      nt_spend();
+      nt_del2(n, m);
+      u32 l = label;
+      label += 1u;
+      u32 dm = nt_alloc(NT_DUP, l, 0);
+      nt_connect(dm * 4, j.p1);
+      u32 a1 = nt_alloc(NT_ABORTED, j.a, 0);
+      u32 a2 = nt_alloc(NT_ABORTED, j.a, 0);
+      nt_connect(a1 * 4 + 1, dm * 4 + 1);
+      nt_connect(a1 * 4, i.p1);
+      nt_connect(a2 * 4 + 1, dm * 4 + 2);
+      nt_connect(a2 * 4, i.p2);
+      return;
+    }
+    case NT_SPLIT_STUCK: {
+      nt_spend();
+      nt_del2(n, m);
+      u32 c1 = nt_alloc(NT_STUCK, j.a, 0);
+      u32 c2 = nt_alloc(NT_STUCK, j.a, 0);
+      nt_connect(c1 * 4, i.p1);
+      nt_connect(c2 * 4, i.p2);
+      return;
+    }
+    case NT_ERA_PAIR: {
+      nt_spend();
+      nt_del2(n, m);
+      u32 el = nt_alloc(NT_ERA, 0, 0);
+      u32 er = nt_alloc(NT_ERA, 0, 0);
+      nt_connect(el * 4, j.p1);
+      nt_connect(er * 4, j.p2);
+      return;
+    }
+    case NT_ERA_ABORTED: {
+      nt_spend();
+      nt_del2(n, m);
+      u32 e = nt_alloc(NT_ERA, 0, 0);
+      nt_connect(e * 4, j.p1);
+      return;
+    }
+    case NT_ERA_LEAF: {
+      nt_spend();
+      nt_del2(n, m);
+      return;
+    }
+    case NT_DUP_PLANNED: {
+      u32 s = nt_plan_of(j.p1);
+      if (s == 0) {
+        nt_dup_pair(n, i, m, j);
+      } else {
+        nt_dup_closure(s, n, i, m);
+      }
+      return;
+    }
+    case NT_DUP_ABORTED: {
+      nt_spend();
+      nt_del2(n, m);
+      u32 a1 = nt_alloc(NT_ABORTED, j.a, 0);
+      u32 a2 = nt_alloc(NT_ABORTED, j.a, 0);
+      u32 dm = nt_alloc(NT_DUP, i.a, 0);
+      nt_alloc(NT_ZERO, 0, 0);
+      nt_connect(dm * 4, j.p1);
+      nt_connect(a1 * 4 + 1, dm * 4 + 1);
+      nt_connect(a2 * 4 + 1, dm * 4 + 2);
+      nt_connect(a1 * 4, i.p1);
+      nt_connect(a2 * 4, i.p2);
+      return;
+    }
+    case NT_DUP_DUP: {
+      nt_spend();
+      nt_del2(n, m);
+      if (i.a == j.a) {
+        nt_connect(i.p1, j.p1);
+        nt_connect(i.p2, j.p2);
+      } else {
+        u32 m1 = nt_alloc(NT_DUP, j.a, 0);
+        u32 m2 = nt_alloc(NT_DUP, j.a, 0);
+        u32 n1 = nt_alloc(NT_DUP, i.a, 0);
+        u32 n2 = nt_alloc(NT_DUP, i.a, 0);
+        nt_connect(m1 * 4, i.p1);
+        nt_connect(m2 * 4, i.p2);
+        nt_connect(n1 * 4, j.p1);
+        nt_connect(n2 * 4, j.p2);
+        nt_connect(m1 * 4 + 1, n1 * 4 + 1);
+        nt_connect(m1 * 4 + 2, n2 * 4 + 1);
+        nt_connect(m2 * 4 + 1, n1 * 4 + 2);
+        nt_connect(m2 * 4 + 2, n2 * 4 + 2);
+      }
+      return;
+    }
+    case NT_DUP_LEAF: {
+      nt_spend();
+      nt_del2(n, m);
+      u32 c1 = nt_alloc(j.k, j.a, j.b);
+      u32 c2 = nt_alloc(j.k, j.a, j.b);
+      nt_connect(c1 * 4, i.p1);
+      nt_connect(c2 * 4, i.p2);
+      return;
+    }
+    case NT_OPEN: {
+      nt_spend();
+      nt_delete(m);
+      u32 v = nt_alloc(NT_PAIR, 0, 0);
+      u32 cl = nt_const_node(T[j.a]);
+      u32 cr = nt_const_node(T[j.a + 1]);
+      nt_connect(v * 4 + 1, cl * 4);
+      nt_connect(v * 4 + 2, cr * 4);
+      nt_connect(v * 4, n * 4);
+      return;
+    }
+  }
+}
+// </generated>
+
+// Is fi the step of an unbounded recursion (Core.bend's is.limit)?
+bool nt_limit(u32 fi) {
+  return fi >= 0x80000000u && fi <= 0xFFFFFFF2u;
+}
+
+// The loop: nt_reduce's. Pop, skip a stale pair, fire; stop when no pair is
+// left, a rule failed, the next pair is Bend's to fire (it stays stacked),
+// the room ran out, or the slice did.
+void main() {
+  sp = c_sp; bump = c_bump; free_ = c_free; label = c_label; fuel = c_fuel; err = c_err;
+  why = c_why; spmax = c_spmax; room = c_room; jcap = c_jcap; vcap = c_vcap;
+  jn = 0u; vn = 0u; full = 0u;
+  u32 slice = c_slice;
+  u32 pops = 0u;
+  bool stopped = false;
+  bool cramped = false;
+  while (err == 0u && sp != 0u && full == 0u) {
+    if (pops == slice) {
+      break;
+    }
+    pops += 1u;
+    u32 top = sp - 1u;
+    u32 a   = M[top * 8u + 6u];
+    u32 b   = M[top * 8u + 7u];
+    u32 ka  = M[a * 8u];
+    u32 kb  = M[b * 8u];
+    if (ka == 0u || kb == 0u || M[a * 8u + 1u] != b * 4u || M[b * 8u + 1u] != a * 4u) {
+      sp = top;
+      continue;
+    }
+    if (ka >= NT_KINDS || kb >= NT_KINDS) {
+      stopped = true;
+      break;
+    }
+    u32 c = nt_rule[ka * NT_KINDS + kb];
+    u32 r = c >= 128u ? c - 128u : c;
+    u32 n = c >= 128u ? b : a;
+    u32 m = c >= 128u ? a : b;
+    if (r == NT_NONE || r == NT_BEND) {
+      stopped = true;
+      break;
+    }
+    NtI i = nt_info(n);
+    NtI j = nt_info(m);
+    if (r == NT_APPLY_REF && nt_limit(j.b)) {
+      stopped = true;
+      break;
+    }
+    // Room for what the rule makes, agents and stacked pairs: a template's
+    // agents and wires; for guided copying as much again as the net (a
+    // guess, past which the run starts over); for any other rule eight.
+    u32 need = 8u;
+    if (r == NT_APPLY_REF) {
+      u32 at = T[2u + j.a];
+      need = T[at] + T[at + 3u];
+    } else if (r == NT_DUP_PLANNED) {
+      need = bump;
+    }
+    if (bump + need > room || sp + need > room) {
+      cramped = true;
+      break;
+    }
+    sp = top;
+    nt_apply(r, n, i, m, j);
+  }
+  c_sp = sp; c_bump = bump; c_free = free_; c_label = label; c_fuel = fuel; c_err = err;
+  c_why = why; c_spmax = spmax; c_pops += pops; c_full = full;
+  c_state = full != 0u ? 2u : cramped ? 3u : (!stopped && err == 0u && sp != 0u) ? 1u : 0u;
+}

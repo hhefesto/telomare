@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# gate.sh [build|tests|goldens|lsp|perr|corpus|proofs|all|threads]...: the
-# handoff's verifying checks by hand, as P1-P7 ran them, and the proofs.
+# gate.sh [build|tests|goldens|lsp|perr|corpus|proofs|all|threads|gpu]...:
+# the handoff's verifying checks by hand, as P1-P7 ran them, and the proofs.
 # Binaries go to $GATE/bin and logs to $GATE/logs; GATE defaults to
 # /tmp/telomare-gate. Run from anywhere in the repo, inside `nix develop`.
 # `nix flake check` is the rest of the gate. `threads` (not in `all`) runs
-# the IC's goldens and the corpus's meters on many threads (P8 N4).
+# the IC's goldens and the corpus's meters on many threads (P8 N4); `gpu`
+# (not in `all`) the net's tests, the IC's goldens and the corpus's meters
+# on the GPU's loop (P8 N5).
 set -uo pipefail
 S=${GATE:-/tmp/telomare-gate}
 R=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
@@ -24,9 +26,9 @@ build() {
 }
 
 tests() {
-  echo "== generated ic.c"
+  echo "== generated ic.c and ic.comp"
   bend bend/dev/genic.bend -o "$B/genic" || { echo "BUILD FAILED genic"; fail=1; }
-  if "$B/genic" | cmp -s - bend/effs/ic.c; then echo ok
+  if "$B/genic" comp | cmp -s - bend/effs/ic.comp && "$B/genic" | cmp -s - bend/effs/ic.c; then echo ok
   else echo "GENERATED DIFF"; fail=1; fi
   for t in lexical front bind size sem eal ealm ic fast telc native rules netsem ${EXTRA_TESTS:-}; do
     echo "== test $t"
@@ -150,19 +152,25 @@ proofs() {
   done
 }
 
-# The IC's goldens on 4 threads, and the corpus's meters on 2, 4 and 8
-# (GOLDEN_THREADS, CORPUS_THREADS; TELOMARE_IC_THREADS, P8 N4): everything
-# shown must be the one loop's, the count need not be (it depends on the
-# order pairs fire in). The goldens are the cases that run the net, and the
-# compiles their .telc cases read: a program's .ic-compile, or its .compile
-# where it has none (eal-refused).
-threads() {
-  local n m ref p o c
-  local pats="*.ic *.ic-carry *.ic-abort *.ic-reject *.ic-meter *.test-game-ic *.ic-compile *.telc-ic"
+# The IC's goldens: the cases that run the net, and the compiles their .telc
+# cases read: a program's .ic-compile, or its .compile where it has none
+# (eal-refused).
+ic_pats() {
+  local c pats="*.ic *.ic-carry *.ic-abort *.ic-reject *.ic-meter *.test-game-ic *.ic-compile *.telc-ic"
   for c in test/golden/expected/*.telc-ic; do
     c=$(basename "${c%.telc-ic}")
     [ -f "test/golden/expected/$c.ic-compile" ] || pats="$pats $c.compile"
   done
+  echo "$pats"
+}
+
+# The IC's goldens on 4 threads, and the corpus's meters on 2, 4 and 8
+# (GOLDEN_THREADS, CORPUS_THREADS; TELOMARE_IC_THREADS, P8 N4): everything
+# shown must be the one loop's, the count need not be (it depends on the
+# order pairs fire in).
+threads() {
+  local n m ref p o
+  local pats; pats=$(ic_pats)
   for n in ${GOLDEN_THREADS:-4}; do
     echo "== goldens, $n threads"
     TELOMARE_IC_THREADS=$n bash test/golden/run.sh "$B" check-shown $pats > "$S/logs/goldens-t$n.out" 2>&1
@@ -185,6 +193,47 @@ threads() {
   cd "$R"
 }
 
+# The GPU's loop (TELOMARE_IC_LOOP=gpu, P8 N5). It runs on one invocation,
+# so it must be C's to the word: tests/native.bend and tests/rules.bend on
+# it (their nets against IC.bend's), the IC's goldens with their counts, and
+# the corpus's meters against the oracle's displays and the port's records,
+# counts included. Needs a Vulkan device (TELOMARE_IC_GPU=N picks one) and
+# its loader (TELOMARE_VULKAN, the dev shell's).
+gpu() {
+  local t m ref p o
+  local pats; pats=$(ic_pats)
+  export TELOMARE_IC_LOOP=gpu
+  for t in native rules; do
+    echo "== test $t, the GPU's loop"
+    bend bend/tests/$t.bend -o "$B/test-$t" || { echo "BUILD FAILED $t"; fail=1; continue; }
+    awk -v n="$t" '$0 ~ "^    "n" = \\[" {on=1; next} on && /\];/ {on=0} on {gsub(/[" ]/,""); print "ok " $0}' nix/bend.nix > "$S/logs/test-$t.exp"
+    "$B/test-$t" > "$S/logs/test-$t-gpu.out" 2>&1
+    if diff "$S/logs/test-$t.exp" "$S/logs/test-$t-gpu.out" > /dev/null; then
+      echo "ok: $(wc -l < "$S/logs/test-$t-gpu.out") groups"
+    else
+      echo "MISMATCH $t, the GPU's loop"; diff "$S/logs/test-$t.exp" "$S/logs/test-$t-gpu.out"; fail=1
+    fi
+  done
+  echo "== goldens, the GPU's loop"
+  bash test/golden/run.sh "$B" check $pats > "$S/logs/goldens-gpu.out" 2>&1
+  tail -1 "$S/logs/goldens-gpu.out"
+  grep -q '^FAIL' "$S/logs/goldens-gpu.out" && { grep '^FAIL' "$S/logs/goldens-gpu.out"; fail=1; }
+  echo "== corpus meters, the GPU's loop"
+  cd "$R/bend/dev/corpus"
+  m=0
+  for ref in *.hs-ic; do
+    p=${ref%.hs-*}
+    o=$S/logs/corpus-$p.gpu
+    timeout 1200 "$B/telomare" $p.tel --ic --meter < /dev/null > $o 2>&1
+    if ! diff -q <(grep -v '^IC interactions' $o) $ref > /dev/null; then echo "METER DISPLAY DIFF $p"; fail=1
+    elif ! diff -q $o $p.port-ic-meter > /dev/null; then echo "METER DIFF $p"; fail=1
+    else m=$((m+1)); fi
+  done
+  echo "meters same: $m"
+  cd "$R"
+  unset TELOMARE_IC_LOOP
+}
+
 for s in "${steps[@]}"; do
   case $s in
     build) build ;;
@@ -196,6 +245,7 @@ for s in "${steps[@]}"; do
     proofs) proofs ;;
     all) build; tests; goldens; lsp; perr; corpus; proofs ;;
     threads) threads ;;
+    gpu) gpu ;;
   esac
 done
 [ $fail -eq 0 ] && echo "GATE OK" || echo "GATE FAILED"

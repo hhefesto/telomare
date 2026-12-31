@@ -253,10 +253,18 @@ let
 
   # `bend` in the sandbox, over a writable copy of the sources: its release
   # launcher keeps state under HOME and checks for updates unless told not to.
+  # Bend's clang finds Vulkan's headers on CPATH (ic.c's GPU loop, P8 N5), and
+  # genic.bend compiles the GPU's shader with glslang.
   bendCommand =
     name: source: script:
-    pkgs.runCommand name { nativeBuildInputs = [ bend ]; } ''
+    pkgs.runCommand name {
+      nativeBuildInputs = [
+        bend
+        leanPkgs.glslang
+      ];
+    } ''
       export HOME=$TMPDIR BEND_NO_TELEMETRY=1
+      export CPATH=${leanPkgs.vulkan-headers}/include
       cp -r ${source}/. .
       chmod -R u+w .
       ${script}
@@ -333,11 +341,14 @@ in
     touch $out
   '';
 
-  # bend/effs/ic.c's generated parts are what bend/dev/genic.bend prints, from
-  # IC.bend's dispatch and bend/Rules.bend's table (built: interpreted, it runs
-  # out of stack reading ic.c).
+  # bend/effs/ic.c's and ic.comp's generated parts are what bend/dev/genic.bend
+  # prints, from IC.bend's dispatch and bend/Rules.bend's table, ic.c's SPIR-V
+  # from ic.comp through glslang (built: interpreted, it runs out of stack
+  # reading ic.c).
   icGenerated = bendCommand "ic-generated" bendSrc ''
     bend bend/dev/genic.bend -o genic
+    ./genic comp > ic.comp.generated
+    diff bend/effs/ic.comp ic.comp.generated
     ./genic > ic.c.generated
     diff bend/effs/ic.c ic.c.generated
     touch $out

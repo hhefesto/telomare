@@ -4,16 +4,22 @@ import ../Rules.bend as Ru
 import ../Text.bend as Tx
 
 # bend/effs/ic.c with its generated parts generated: reads the file and prints
-# it, each part between `// <generated NAME>` and `// </generated>` replaced.
+# it, each part between `// <generated NAME>` and `// </generated>` replaced;
+# with `comp`, the same for bend/effs/ic.comp, the GPU's shader (P8 N5).
 # From the source root, built (the interpreter runs out of stack reading a
-# file the size ic.c is with its x64 part):
+# file the size ic.c is with its x64 part), the shader first, since ic.c
+# holds its SPIR-V (glslangValidator, from the flake, on the PATH):
 #
-#   bend bend/dev/genic.bend -o /tmp/genic && /tmp/genic > ic.c.new && mv ic.c.new bend/effs/ic.c
+#   bend bend/dev/genic.bend -o /tmp/genic
+#   /tmp/genic comp > ic.comp.new && mv ic.comp.new bend/effs/ic.comp
+#   /tmp/genic > ic.c.new && mv ic.c.new bend/effs/ic.c
 #
-# The flake's `ic-generated` check fails when the file differs from this
+# The flake's `ic-generated` check fails when either file differs from this
 # program's output. The dispatch comes from IC.bend's own rule.of and kinds,
 # the rules' bodies from Rules.bend's table: printed for C's loop (`rules`),
-# again for the threads (`rules-par`, P8 N4), and as x86-64 assembly (`x64`).
+# again for the threads (`rules-par`, P8 N4), as x86-64 assembly (`x64`), and
+# as GLSL for the GPU (`dispatch-glsl`, `rules-glsl` in ic.comp; its SPIR-V,
+# `spirv`, in ic.c).
 
 type KN is Data:
   KN{+k: U32, +name: String}
@@ -214,11 +220,14 @@ def c.port(p: Ru.Pt) -> String:
     case Ru.PJ2{}:
       "j.p2"
 
-# Which machine a rule's C is printed over: C's loop (Nt, nt_*), or the
-# threads' (P8 N4: Ntp, ntp_*, whose labels come from the thread's own range).
+# Which machine a rule's C is printed over: C's loop (Nt, nt_*), the
+# threads' (P8 N4: Ntp, ntp_*, whose labels come from the thread's own
+# range), or the GPU's shader (P8 N5: ic.comp, GLSL, whose machine is the
+# invocation's own variables and buffers, so a primitive takes no Nt).
 type Fl is Data:
   FlSeq{}
   FlPar{}
+  FlGpu{}
 
 # A primitive's name.
 def fl.p(f: Fl, +name: String) -> String:
@@ -227,6 +236,8 @@ def fl.p(f: Fl, +name: String) -> String:
       "nt_" ++ name
     case FlPar{}:
       "ntp_" ++ name
+    case FlGpu{}:
+      "nt_" ++ name
 
 def fl.t(f: Fl) -> String:
   match f:
@@ -234,6 +245,31 @@ def fl.t(f: Fl) -> String:
       "Nt"
     case FlPar{}:
       "Ntp"
+    case FlGpu{}:
+      ""
+
+# A call of primitive `name` on `args`: in C after the machine, x.
+def fl.call.c(empty: Bool, +p: String, +args: String) -> String:
+  match empty:
+    case True{}:
+      p ++ "(x)"
+    case False{}:
+      p ++ "(x, " ++ args ++ ")"
+
+def fl.call(+f: Fl, +name: String, +args: String) -> String:
+  match f:
+    case FlGpu{}:
+      "nt_" ++ name ++ "(" ++ args ++ ")"
+    case _:
+      fl.call.c(String.eq(args, ""), fl.p(f, name), args)
+
+# The template store's words.
+def fl.store(f: Fl) -> String:
+  match f:
+    case FlGpu{}:
+      "T"
+    case _:
+      "x->t"
 
 def c.fresh(f: Fl, +ind: String, +v: String) -> String:
   match f:
@@ -241,30 +277,32 @@ def c.fresh(f: Fl, +ind: String, +v: String) -> String:
       ind ++ "u32 " ++ v ++ " = x->label;\n" ++ ind ++ "x->label += 1;\n"
     case FlPar{}:
       ind ++ "u32 " ++ v ++ " = ntp_fresh(x);\n"
+    case FlGpu{}:
+      ind ++ "u32 " ++ v ++ " = label;\n" ++ ind ++ "label += 1u;\n"
 
 def c.op(+f: Fl, +ind: String, op: Ru.Op) -> String:
   match op:
     case Ru.Spend{}:
-      ind ++ fl.p(f, "spend") ++ "(x);\n"
+      ind ++ fl.call(f, "spend", "") ++ ";\n"
     case Ru.DelN{}:
-      ind ++ fl.p(f, "delete") ++ "(x, n);\n"
+      ind ++ fl.call(f, "delete", "n") ++ ";\n"
     case Ru.DelM{}:
-      ind ++ fl.p(f, "delete") ++ "(x, m);\n"
+      ind ++ fl.call(f, "delete", "m") ++ ";\n"
     case Ru.Del2{}:
-      ind ++ fl.p(f, "del2") ++ "(x, n, m);\n"
+      ind ++ fl.call(f, "del2", "n, m") ++ ";\n"
     case Ru.New{+v, +k, +a, +b}:
-      ind ++ "u32 " ++ v ++ " = " ++ fl.p(f, "alloc") ++ "(x, " ++ c.word(k) ++ ", " ++ c.word(a) ++ ", " ++ c.word(b) ++ ");\n"
+      ind ++ "u32 " ++ v ++ " = " ++ fl.call(f, "alloc", c.word(k) ++ ", " ++ c.word(a) ++ ", " ++ c.word(b)) ++ ";\n"
     case Ru.Spare{+k}:
-      ind ++ fl.p(f, "alloc") ++ "(x, " ++ c.word(k) ++ ", 0, 0);\n"
+      ind ++ fl.call(f, "alloc", c.word(k) ++ ", 0, 0") ++ ";\n"
     case Ru.Fresh{+v}:
       c.fresh(f, ind, v)
     case Ru.Parts{+l, +r}:
-      ind ++ "u32 " ++ l ++ " = " ++ fl.p(f, "const_node") ++ "(x, x->t[j.a]);\n"
-        ++ ind ++ "u32 " ++ r ++ " = " ++ fl.p(f, "const_node") ++ "(x, x->t[j.a + 1]);\n"
+      ind ++ "u32 " ++ l ++ " = " ++ fl.call(f, "const_node", fl.store(f) ++ "[j.a]") ++ ";\n"
+        ++ ind ++ "u32 " ++ r ++ " = " ++ fl.call(f, "const_node", fl.store(f) ++ "[j.a + 1]") ++ ";\n"
     case Ru.Wire{+p, +q}:
-      ind ++ fl.p(f, "connect") ++ "(x, " ++ c.port(p) ++ ", " ++ c.port(q) ++ ");\n"
+      ind ++ fl.call(f, "connect", c.port(p) ++ ", " ++ c.port(q)) ++ ";\n"
     case Ru.Inst{}:
-      ind ++ fl.p(f, "instantiate") ++ "(x, j.a, i.p1, i.p2);\n"
+      ind ++ fl.call(f, "instantiate", "j.a, i.p1, i.p2") ++ ";\n"
 
 def c.ops(+f: Fl, +ind: String, ops: List<&2, Ru.Op>) -> String:
   match ops:
@@ -284,17 +322,24 @@ def c.act(+f: Fl, a: Ru.Act) -> String:
         ++ "      if (i.a == j.a) {\n" ++ c.ops(f, "        ", same)
         ++ "      } else {\n" ++ c.ops(f, "        ", differ) ++ "      }\n"
     case Ru.ByPlan{+plain}:
-      "      u32 s = " ++ fl.p(f, "plan_of") ++ "(x, j.p1);\n      if (s == 0) {\n        " ++ fl.p(f, "dup_pair") ++ "(x, n, i, m, j);\n"
-        ++ "      } else {\n        " ++ fl.p(f, "dup_closure") ++ "(x, s, n, i, m);\n      }\n"
+      "      u32 s = " ++ fl.call(f, "plan_of", "j.p1") ++ ";\n      if (s == 0) {\n        " ++ fl.call(f, "dup_pair", "n, i, m, j") ++ ";\n"
+        ++ "      } else {\n        " ++ fl.call(f, "dup_closure", "s, n, i, m") ++ ";\n      }\n"
 
 def c.rule(+f: Fl, +r: IC.Rule) -> String:
   "    case " ++ rule.name(r) ++ ": {\n" ++ c.act(f, Ru.act(r)) ++ "      return;\n    }\n"
 
 # The plain copy of a pair, out of line: inlined, it costs a run about 3%.
+def c.plain.head(+f: Fl) -> String:
+  match f:
+    case FlGpu{}:
+      "void nt_dup_pair(u32 n, NtI i, u32 m, NtI j) {\n"
+    case _:
+      "static void " ++ fl.p(f, "dup_pair") ++ "(" ++ fl.t(f) ++ "* x, u32 n, NtI i, u32 m, NtI j) {\n"
+
 def c.plain(+f: Fl, a: Ru.Act) -> String:
   match a:
     case Ru.ByPlan{+plain}:
-      "static void " ++ fl.p(f, "dup_pair") ++ "(" ++ fl.t(f) ++ "* x, u32 n, NtI i, u32 m, NtI j) {\n" ++ c.ops(f, "  ", plain) ++ "}\n\n"
+      c.plain.head(f) ++ c.ops(f, "  ", plain) ++ "}\n\n"
     case _:
       ""
 
@@ -305,11 +350,18 @@ def c.rules(+f: Fl, rs: List<&2, IC.Rule>) -> String:
     case Con{+r, rest}:
       c.rule(f, r) ++ c.rules(f, rest)
 
+def c.apply.head(+f: Fl) -> String:
+  match f:
+    case FlGpu{}:
+      "void nt_apply(u32 r, u32 n, NtI i, u32 m, NtI j) {\n"
+    case _:
+      "// Inlined into its one caller: passed on the stack, the two infos cost a\n"
+        ++ "// store-forwarding stall each (P8 N2: 15% of a run).\n"
+        ++ "static inline __attribute__((always_inline)) void " ++ fl.p(f, "apply") ++ "(" ++ fl.t(f) ++ "* x, u8 r, u32 n, NtI i, u32 m, NtI j) {\n"
+
 def c.apply(+f: Fl) -> String:
   c.plain(f, Ru.act(IC.RDupPlanned{}))
-    ++ "// Inlined into its one caller: passed on the stack, the two infos cost a\n"
-    ++ "// store-forwarding stall each (P8 N2: 15% of a run).\n"
-    ++ "static inline __attribute__((always_inline)) void " ++ fl.p(f, "apply") ++ "(" ++ fl.t(f) ++ "* x, u8 r, u32 n, NtI i, u32 m, NtI j) {\n"
+    ++ c.apply.head(f)
     ++ "  switch (r) {\n"
     ++ c.rules(f, fired())
     ++ "  }\n}\n"
@@ -890,9 +942,139 @@ def part.x64() -> String:
     ++ x.ln(".text")
     ++ ");\n"
 
+# The GPU's shader
+# ----------------
+#
+# bend/effs/ic.comp, GLSL (P8 N5): the kinds and the rules' numbers as ic.c
+# has them, the dispatch as one table (the x86-64 loop's: each cell the rule,
+# or 128 plus the rule the other way round), and the rules over the shader's
+# own primitives. genic compiles the shader with the flake's glslang and
+# prints its SPIR-V into ic.c (`spirv`).
+
+def g.kind.defines(ks: List<&2, KN>) -> String:
+  match ks:
+    case Nil{}:
+      ""
+    case Con{x, rest}:
+      match x:
+        case KN{+k, +name}:
+          "#define " ++ name ++ " " ++ U32.show(k) ++ "u\n" ++ g.kind.defines(rest)
+
+def g.rule.defines(rs: List<&2, IC.Rule>, +i: U32) -> String:
+  match rs:
+    case Nil{}:
+      ""
+    case Con{r, rest}:
+      "#define " ++ rule.name(r) ++ " " ++ U32.show(i) ++ "u\n" ++ g.rule.defines(rest, (i + 1 : U32))
+
+def g.cell(known: Bool, +ka: U32, +kb: U32) -> String:
+  match known:
+    case True{}:
+      U32.show(x.cell.flip(rule.index(IC.rule.of(IC.ak.of(ka), IC.ak.of(kb))), rule.index(IC.rule.of(IC.ak.of(kb), IC.ak.of(ka))))) ++ "u"
+    case False{}:
+      "0u"
+
+# After a cell: a comma, and at a row's end a line's (none after the last).
+def g.sep(+kb: U32, last: Bool) -> String:
+  Bool.pick(String, U32.is_eq(kb, IC.stuck()), Bool.pick(String, last, "", ","), ", ")
+
+# Row ka's cells from kb on, n of them; `last`: the table's last row.
+def g.cells(n: Nat, +ka: U32, +kb: U32, +last: Bool) -> String:
+  match n:
+    case 0n:
+      ""
+    case 1n+k:
+      g.cell(kind.known(ka, kinds()) && kind.known(kb, kinds()), ka, kb) ++ g.sep(kb, last)
+        ++ g.cells(k, ka, (kb + 1 : U32), last)
+
+def g.rows(n: Nat, +ka: U32) -> String:
+  match n:
+    case 0n:
+      ""
+    case 1n+k:
+      "  " ++ g.cells(U32.to_nat((IC.stuck() + 1 : U32)), ka, 0, U32.is_eq(ka, IC.stuck())) ++ "\n"
+        ++ g.rows(k, (ka + 1 : U32))
+
+def part.dispatch.glsl() -> String:
+  g.kind.defines(kinds())
+    ++ "#define NT_KINDS " ++ U32.show((IC.stuck() + 1 : U32)) ++ "u\n\n"
+    ++ "// The rules, numbered as ic.c's enum numbers them. NT_BEND: left to Bend.\n"
+    ++ "#define NT_NONE 0u\n#define NT_BEND 1u\n"
+    ++ g.rule.defines(fired(), 2)
+    ++ "\n// IC.bend's rule.of, row ka and column kb: the rule, or 128 plus the rule\n"
+    ++ "// for (kb, ka) when (ka, kb) has none.\n"
+    ++ "const u32 nt_rule[] = u32[](\n"
+    ++ g.rows(U32.to_nat((IC.stuck() + 1 : U32)), 0)
+    ++ ");\n"
+
+def part.rules.glsl() -> String:
+  c.apply(FlGpu{})
+
+# The shader's SPIR-V, for ic.c: the words `glslangValidator -x` printed (in
+# hex, after a comment line), eight to a line.
+
+def spv.keep(keep: Bool, +s: String, rest: List<&2, String>) -> List<&2, String>:
+  match keep:
+    case True{}:
+      Con{s, rest}
+    case False{}:
+      rest
+
+def spv.word.lines(ls: List<&2, String>) -> List<&2, String>:
+  match ls:
+    case Nil{}:
+      []
+    case Con{+l, rest}:
+      spv.keep(String.starts_with(String.trim(l), "0x"), l, spv.word.lines(rest))
+
+def spv.words.of(ts: List<&2, String>) -> List<&2, String>:
+  match ts:
+    case Nil{}:
+      []
+    case Con{+t, rest}:
+      spv.keep(String.starts_with(String.trim(t), "0x"), String.trim(t), spv.words.of(rest))
+
+def spv.words(ls: List<&2, String>) -> List<&2, String>:
+  match ls:
+    case Nil{}:
+      []
+    case Con{l, rest}:
+      List.append(&2, String, spv.words.of(String.split(l, ',')), spv.words(rest))
+
+def spv.fmt(ws: List<&2, String>, +i: U32) -> String:
+  match ws:
+    case Nil{}:
+      Bool.pick(String, U32.is_zero(i), "", "\n")
+    case Con{w, rest}:
+      Bool.pick(String, U32.is_zero(i), "  ", "") ++ w ++ Bool.pick(String, U32.is_eq(i, 7), ",\n", ",")
+        ++ spv.fmt(rest, Bool.pick(U32, U32.is_eq(i, 7), 0, (i + 1 : U32)))
+
+def spv.part(+out: String) -> String:
+  +ws = spv.words(spv.word.lines(String.lines(out)))
+  "// ic.comp's SPIR-V, as the flake's glslang compiles it: " ++ Nat.show(List.length(&2, String, ws)) ++ " words.\n"
+    ++ "static const u32 ntg_spirv[] = {\n" ++ spv.fmt(ws, 0) ++ "};\n"
+
+def spv.ok(ok: Bool, o: String, e: String) -> String:
+  match ok:
+    case True{}:
+      spv.part(o)
+    case False{}:
+      "#error glslangValidator failed: " ++ String.join(String.lines(o ++ e), " ") ++ "\n"
+
+def spv.ran(r: Result<&1, &1, U32 & String, U32 & (String & String)>) -> String:
+  match r:
+    case Fail{e}:
+      (code, msg) = e
+      "#error glslangValidator: " ++ msg ++ "\n"
+    case Done{out}:
+      (code, oe) = out
+      (o, e) = oe
+      spv.ok(U32.is_zero(code), o, e)
+
 # The file
 # --------
 
+# The parts by name; `spirv` is the shader's, compiled.
 def part.named.x64(x64: Bool, +name: String) -> String:
   match x64:
     case True{}:
@@ -900,7 +1082,28 @@ def part.named.x64(x64: Bool, +name: String) -> String:
     case False{}:
       "#error unknown generated part " ++ name ++ "\n"
 
-def part.named.if(rules: Bool, dispatch: Bool, +name: String) -> String:
+def part.named.spv(yes: Bool, +name: String, +spv: String) -> String:
+  match yes:
+    case True{}:
+      spv
+    case False{}:
+      part.named.x64(String.eq(name, "x64"), name)
+
+def part.named.rg(yes: Bool, +name: String, +spv: String) -> String:
+  match yes:
+    case True{}:
+      part.rules.glsl()
+    case False{}:
+      part.named.spv(String.eq(name, "spirv"), name, spv)
+
+def part.named.gpu(yes: Bool, +name: String, +spv: String) -> String:
+  match yes:
+    case True{}:
+      part.dispatch.glsl()
+    case False{}:
+      part.named.rg(String.eq(name, "rules-glsl"), name, spv)
+
+def part.named.if(rules: Bool, dispatch: Bool, +name: String, +spv: String) -> String:
   match rules:
     case True{}:
       part.rules()
@@ -909,17 +1112,17 @@ def part.named.if(rules: Bool, dispatch: Bool, +name: String) -> String:
         case True{}:
           part.dispatch()
         case False{}:
-          part.named.x64(String.eq(name, "x64"), name)
+          part.named.gpu(String.eq(name, "dispatch-glsl"), name, spv)
 
-def part.named.par(par: Bool, +name: String) -> String:
+def part.named.par(par: Bool, +name: String, +spv: String) -> String:
   match par:
     case True{}:
       part.rules.par()
     case False{}:
-      part.named.if(String.eq(name, "rules"), String.eq(name, "dispatch"), name)
+      part.named.if(String.eq(name, "rules"), String.eq(name, "dispatch"), name, spv)
 
-def part.named(+name: String) -> String:
-  part.named.par(String.eq(name, "rules-par"), name)
+def part.named(+name: String, +spv: String) -> String:
+  part.named.par(String.eq(name, "rules-par"), name, spv)
 
 type LO is Data:
   LO{+emit: String, +inside: Bool}
@@ -935,22 +1138,22 @@ def line.closes(closes: Bool, +l: String) -> LO:
     case False{}:
       LO{"", True{}}
 
-def line.opens(opens: Bool, +l: String) -> LO:
+def line.opens(opens: Bool, +l: String, +spv: String) -> LO:
   match opens:
     case True{}:
-      LO{l ++ "\n" ++ part.named(marker.name(l)), True{}}
+      LO{l ++ "\n" ++ part.named(marker.name(l), spv), True{}}
     case False{}:
       LO{l ++ "\n", False{}}
 
 # What line l becomes. `inside`: in a part, whose old lines are dropped.
-def line.out(inside: Bool, +l: String) -> LO:
+def line.out(inside: Bool, +l: String, +spv: String) -> LO:
   match inside:
     case True{}:
       line.closes(String.eq(l, "// </generated>"), l)
     case False{}:
-      line.opens(String.starts_with(l, "// <generated "), l)
+      line.opens(String.starts_with(l, "// <generated "), l, spv)
 
-def lines.out(ls: List<&2, String>, acc: LO) -> String:
+def lines.out(ls: List<&2, String>, acc: LO, +spv: String) -> String:
   match ls:
     case Nil{}:
       match acc:
@@ -959,20 +1162,43 @@ def lines.out(ls: List<&2, String>, acc: LO) -> String:
     case Con{+l, rest}:
       match acc:
         case LO{emit, inside}:
-          emit ++ lines.out(rest, line.out(inside, l))
+          emit ++ lines.out(rest, line.out(inside, l, spv), spv)
 
 # The extra newline of the empty string after the last line.
 def chomp(+s: String) -> String:
   String.take(s, (String.length(s) - 1n : Nat))
 
-def file.of(r: Result<&1, &1, String, String>) -> String:
+def file.of(r: Result<&1, &1, String, String>, +spv: String) -> String:
   match r:
     case Fail{e}:
       "#error " ++ e
     case Done{s}:
-      chomp(lines.out(String.lines(s), LO{"", False{}}))
+      chomp(lines.out(String.lines(s), LO{"", False{}}, spv))
 
+# ic.c, its `spirv` the shader's as printed here, compiled.
+def c.file(+comp: String) -> IO(Unit):
+  do IO<Unit>:
+    g : Result<&1, &1, U32 & String, U32 & (String & String)> <- Process.run("glslangValidator", ["-V", "-x", "--quiet", "--stdin", "-S", "comp", "-o", "/dev/stdout"], comp, 67108864, 600000)
+    r : Result<&1, &1, String, String> <- Tx.read_file("bend/effs/ic.c")
+    IO.write(file.of(r, spv.ran(g)))
+
+def out.if(comp.only: Bool, +comp: String) -> IO(Unit):
+  match comp.only:
+    case True{}:
+      IO.write(comp)
+    case False{}:
+      c.file(comp)
+
+def out(+comp: String, xs: List<String>) -> IO(Unit):
+  match xs:
+    case self <> +arg <> rest:
+      out.if(String.eq(arg, "comp"), comp)
+    case _:
+      c.file(comp)
+
+# `genic` prints ic.c, `genic comp` ic.comp.
 def main() -> IO(Unit):
   do IO<Unit>:
-    r : Result<&1, &1, String, String> <- Tx.read_file("bend/effs/ic.c")
-    IO.write(file.of(r))
+    xs : List<String> <- IO.args()
+    s : Result<&1, &1, String, String> <- Tx.read_file("bend/effs/ic.comp")
+    out(file.of(s, ""), xs)
